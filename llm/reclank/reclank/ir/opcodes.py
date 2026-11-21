@@ -16,6 +16,7 @@ the runners that the table names. PROGRAMS.md describes the records.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 
@@ -32,6 +33,14 @@ T_NONE, T_INT, T_F32, T_SLOT = 0, 1, 2, 3
 # records launch the same kernels with the same arguments on one graph, chained by tail launches
 # (runtime/graphs.cu: the chains).
 F_LAYER, F_LAYER_END, F_LAYER_SHIFT = 1, 2, 8
+# F_SIDE: the record runs on a branch beside the records after it (the CUDA runtime's side stream, from the
+# point of its first such record); F_JOIN: the stream waits for the branch before this record. A segment
+# that ends with a branch open joins it there. The CPU runners run the records in order. Two rules for a
+# program: the temporaries of the records beside a branch must live (in the program's order) across the
+# whole branch, or alloc.pack gives them one the branch still uses; and the branch has its own int8 x
+# only (the products of the int8 kernels, k_kq_ft and the like), so a product with another scratch of the
+# program (the float16 x, the BF16 rows and parts) must not run on a branch or beside one.
+F_SIDE, F_JOIN = 4, 16
 
 B, C, G = ("cpu", "gpu"), ("cpu",), ("gpu",)
 
@@ -308,7 +317,31 @@ TABLE = [
     ("DG_ATTN", 334, G, "t queries over rows of a layer's cache, query i the rows [lo[i], hi[i]), GQA, scale 1, float32"),
     ("DG_MOE", 336, G, "the routed experts of a layer on the GPU: BF12 rows, float32 products; the pairs sorted by expert, act = gelu(gate) up, de, the sum of each token over its slots"),
     ("DG_SPLIT", 337, G, "the CPU's ids of a layer's pairs: the expert, or -1 for an expert the GPU holds (its slot in map)"),
-    ("DG_SAMPLE", 335, G, "per row of logits: the temperature, the end-token ban, the entropy, the argmax, an inverse-CDF sample; the processed logits kept, their softmax out"),
+    ("DG_SAMPLE", 335, B, "per row of logits: the temperature, the end-token ban, the entropy, the argmax, an inverse-CDF sample; the processed logits kept, their softmax out"),
+    # Nemotron-Labs-Sigma (models/sigma/gpu.py)
+    ("SG_MEAN", 381, B, "per row of probabilities: their sum times the rows of a table of 16 values (the estimate of the clean latent), by parts of the vocabulary added in order"),
+    # Hy4-flash (models/hy4/program.py, kernels/hy4/hy4.cu)
+    ("HY_HC_PRE", 382, G, "the input of a sublayer from 4 streams: the mixes of the normed streams, the pre and post gates, the pre sum, its RMS norm"),
+    ("HY_HC_POST", 383, G, "each stream += its post gate times y"),
+    ("HY_KV", 384, G, "the latent (RMS norm) and the rope key of each token into the float16 cache"),
+    ("HY_ATTN", 385, G, "the absorbed MLA over the cache: keys of 512 + 64 rope, values the 512 latent, a sink a head, a window, causal, or the indexer's keys"),
+    ("Q8_GLINEAR", 386, G, "x times a Q8_0 matrix in groups (block diagonal: the k_b and v_b of each head), x of any strides"),
+    ("HY_ENGRAM_ROWS", 387, G, "the E4M3 rows of Engram: their values, the RMS norm, times the lookup norm"),
+    ("HY_ENGRAM", 388, G, "the gates of Engram's keys and its value into the streams"),
+    ("HY_IDX_POOL", 389, G, "the indexer's value and gate rows into their cache, and the pooled key of each group of 4 the run completes"),
+    ("HY_IDX_SCORE", 390, G, "the indexer's score of each pool a query sees: the sum over the heads of relu(q . pool) weight"),
+    ("HY_EXPAND", 391, G, "the positions of the chosen pools, then the query's own group up to it"),
+    # Inkling 2 Mini (models/inkling2/program.py, kernels/inkling/inkling.cu)
+    ("INK_ATTN_RES", 392, G, "the block attention residual: a softmax over the RMS-normalized block states and the partial with 1 to 4 learned queries"),
+    ("INK_RMSCAT", 393, G, "[rms(h), rms(m)] of each row (no weight): a message gate's input"),
+    ("INK_GATE_MIX", 394, G, "(1 - tanh f) h + tanh(g) m"),
+    ("INK_QR", 395, G, "the queries and relative states of each head: times the scale, L2-clipped, times the log scale of the position (full layers)"),
+    ("INK_CONV", 396, G, "the causal depthwise conv of kernel 4 with its state (static taps, or per-token taps of each head), the residual, a head's L2 clip or RMS norm, to rows or the cache"),
+    ("INK_ATTN", 397, G, "attention over a visit's float32 cache with a relative bias of each token (its states times the profiles by distance), a sink logit of each token and head, a window, GQA"),
+    ("INK_MIXNORM", 398, G, "the drafter's context or f_rnn: rmsnorm of the taps mixed by alpha, times w, to rows or a ring"),
+    ("INK_DPREP", 399, G, "the drafter's head norm and NEOX rope of q or k (or none, v), to rows or a visit's float16 cache"),
+    ("INK_RNN", 400, G, "the drafter's Markov cell: the state's gate and candidate, the latent"),
+    ("INK_CONV_STATE", 401, G, "the commit of a verify group's conv state: the last 3 inputs after its first n rows"),
     # SeedVR2's video VAE: the causal convs' caches in 16 bits (the tensor cores' x: the same bits)
     ("ENC_BF16_PACK", 338, G, "float32 values to bfloat16, or float16 (saturated), as uint16: k_enc_conv_tc's rounding of x"),
     ("ENC_I16_PACK", 339, G, "float32 rows to I16 rows: groups of 64 as int16 (two int8) with a scale each, k_enc_conv_i16's quantization of x"),
@@ -321,8 +354,42 @@ OPS = {name: code for name, code, _, _ in TABLE}
 OP_NAMES = {code: name for name, code in OPS.items()}
 RUNNERS = {name: runners for name, _, runners, _ in TABLE}
 globals().update(OPS)
-__all__ = ["NARG", "MAGIC", "T_NONE", "T_INT", "T_F32", "T_SLOT", "F_LAYER", "F_LAYER_END", "F_LAYER_SHIFT",
+__all__ = ["NARG", "MAGIC", "T_NONE", "T_INT", "T_F32", "T_SLOT", "F_LAYER", "F_LAYER_END", "F_LAYER_SHIFT", "F_SIDE", "F_JOIN",
            "OP_NAMES"] + list(OPS)
+
+
+
+def table_version():
+    """The version of the table: 63 bits of a hash of what a compiled runner depends on (the record's
+    size, the magic, the tags and flags, and the name, code and runners of every row; not the texts).
+    The header has it (GP_TABLE_VERSION), each library gives the one it was built with
+    (rc_table_version, rc_gpu_table_version), and check_lib compares that with this one at the load: a
+    library or an object of a build made from another table (an opcodes.h not written again after an
+    edit here, a stale cached object) fails to load in place of misreading records."""
+    key = repr((NARG, MAGIC, (T_NONE, T_INT, T_F32, T_SLOT), (F_LAYER, F_LAYER_END, F_LAYER_SHIFT, F_SIDE, F_JOIN),
+                [(name, code, tuple(runners)) for name, code, runners, _ in TABLE]))
+    return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "little") & ((1 << 63) - 1)
+
+
+TABLE_VERSION = table_version()
+
+
+def check_lib(lib, fn, what):
+    """Raise when the library lib (ctypes) was built from another table: fn, the name of its function
+    that gives GP_TABLE_VERSION; what, its name for the message."""
+    import ctypes
+    f = getattr(lib, fn, None)
+    if f is None:
+        raise RuntimeError("%s has no %s: it was built before the table had a version; rebuild it" % (what, fn))
+    f.restype = ctypes.c_int64
+    f.argtypes = []
+    got = int(f())
+    if got != TABLE_VERSION:
+        raise RuntimeError(
+            "%s was built from opcode table %016x, Python has %016x (reclank/ir/opcodes.py): run python -m "
+            "reclank.ir.opcodes to write backends/include/opcodes.h, then the library builds again" % (
+                what, got, TABLE_VERSION))
+
 
 HEADER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "backends",
                       "include", "opcodes.h")
@@ -352,6 +419,8 @@ def header():
 
 #define GP_NARG %d
 #define GP_MAGIC 0x%XLL   /* "GPROG001" */
+/* the version of this table (opcodes.table_version): each library gives it, Python checks it at the load */
+#define GP_TABLE_VERSION 0x%016XLL
 
 typedef struct {
     int32_t op;
@@ -362,8 +431,9 @@ typedef struct {
 
 enum { GP_T_NONE = %d, GP_T_INT = %d, GP_T_F32 = %d, GP_T_SLOT = %d };
 
-/* the flags of a record: the first of a layer (its index + 1 from GP_F_LAYER_SHIFT), the first after the layers */
-enum { GP_F_LAYER = %d, GP_F_LAYER_END = %d, GP_F_LAYER_SHIFT = %d };
+/* the flags of a record: the first of a layer (its index + 1 from GP_F_LAYER_SHIFT), the first after the layers;
+ * a record on the branch beside the stream, the record that waits for the branch */
+enum { GP_F_LAYER = %d, GP_F_LAYER_END = %d, GP_F_LAYER_SHIFT = %d, GP_F_SIDE = %d, GP_F_JOIN = %d };
 
 enum {
 %s
@@ -381,7 +451,7 @@ static inline int gp_op_known(int op)
 }
 
 #endif
-""" % (NARG, MAGIC, T_NONE, T_INT, T_F32, T_SLOT, F_LAYER, F_LAYER_END, F_LAYER_SHIFT, "\n".join(rows),
+""" % (NARG, MAGIC, TABLE_VERSION, T_NONE, T_INT, T_F32, T_SLOT, F_LAYER, F_LAYER_END, F_LAYER_SHIFT, F_SIDE, F_JOIN, "\n".join(rows),
        "\n".join(cases))
 
 

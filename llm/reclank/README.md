@@ -171,6 +171,8 @@ server" and "Weightkeeper".
 | LFM2.5-24B-A2B | MoE, 64 experts, short convolutions plus attention | `reclank/models/qwen/` |
 | Nemotron 3.5 Bolt | MoE, Mamba plus attention, LiLiCorr drafter | `reclank/models/nemotron/` |
 | GLM-5.3-Flash | MoE, EXL3 experts, DSpark drafter (check scripts, no server yet) | `reclank/models/glm53/` |
+| Nemotron-Labs-Sigma-8B | Dense 8B, continuous diffusion: blocks of 32 tokens denoised in a 16-value latent (base and instruct; GPU or CPU) | `reclank/models/sigma/` |
+| Hy4-flash | MoE, 512 experts on a latent, MLA with an indexer, 4 hyper-connection streams, Engram (Q4_K_M GGUF; GPU) | `reclank/models/hy4/` |
 
 The encoders in `reclank/encoders/` add images, audio, and video clips to
 these models. The server takes an encoder file with `--mmproj`.
@@ -420,6 +422,7 @@ lists them. The important ones:
 | `RECLANK_API_KEY` | change-me | The Bearer key of the server. |
 | `RECLANK_QUIET` | 0 | Do not print the load report. |
 | `RECLANK_LIBS_DIR` | ~/.cache/reclank/libs | The folder of the built C and CUDA libraries. |
+| `RECLANK_PREBUILT` | ./prebuilt | The folders of libraries built elsewhere (`scripts/pack_reclank.sh`); off: none. |
 | `RECLANK_MODELS` | ~/models | The folder of the downloads of `python -m reclank.setup`. |
 
 ## Hardware
@@ -436,6 +439,51 @@ CPU computes the rest. On a card of fewer than 8 SMs (a Quadro P1000)
 Qwen3.6 runs its prompts on the GPU and its decode on the CPU: the card's
 dense products are slower than the CPU's (the P1000 decoded 12.5 tok/s,
 the CPU 14.8; the prompts 2-4x the CPU's).
+
+CUDA 12.8 does not build on Ubuntu 26.04 as installed: glibc 2.43
+declares `cospi`, `sinpi` and `rsqrt` `noexcept` and CUDA's
+`crt/math_functions.h` does not ("exception specification is
+incompatible"), and gcc 15 is newer than CUDA 12.8 takes. The build
+handles both: it makes a shadow of the toolkit with that header fixed
+(under `~/.cache/reclank/libs/<machine>/cuda_fix`) and builds with the
+newest `g++-N` the toolkit takes (`sudo apt install g++-14`), unless
+`NVCC_CCBIN` is set; `RECLANK_CUDA_FIX=0` turns this off. The sm_61
+library it builds from the stock CUDA 12.8 has the same machine code as
+one built by hand. Two more ways:
+
+- `scripts/cuda12_glibcfix.sh` makes the same shadow by hand
+  (`~/.local/cuda-12.8-glibcfix`). Then set
+  `RECLANK_CUDA=$HOME/.local/cuda-12.8-glibcfix/bin/nvcc` and
+  `NVCC_CCBIN=/usr/bin/g++-14` in `~/.config/reclank/env`.
+- `scripts/pack_reclank.sh` on a machine that builds makes a copy of the
+  tree with its libraries in `prebuilt/` (default sm_61 and the
+  avx512_vnni, avx512 and avx2 tiers; `ARCHS`, `TIERS`). The other
+  machine unpacks it and needs no nvcc and no C compiler, only the
+  NVIDIA driver (Ubuntu 26.04's 580, the last branch for Pascal) and
+  Python with NumPy, Jinja2, Pillow and regex (`sudo apt install
+  python3-numpy python3-jinja2 python3-pil python3-regex`). A prebuilt
+  library is taken while the C and CUDA sources of the copy are the ones
+  it was built from. After an edit of a kernel the copy builds again,
+  and that needs the compilers (CUDA 12.8, g++-14, gcc). Its start
+  scripts: `scripts/serve_bolt.sh`
+  (Nemotron 3.5 Bolt and its drafter; `CTX=fit` keeps every expert on
+  the card), `scripts/serve_gemma26b.sh` (Gemma 4 26B q4_0, its drafter
+  and images), `scripts/serve_gemma12b.sh` (Gemma 4 12B in BF12, below,
+  its drafter and images) and `scripts/serve_embedgemma.sh`
+  (EmbeddingGemma 2 on the CPU, port 8082); `-d` runs one in the
+  background, and each script's head lists its settings.
+
+The Gemma 4 12B also runs on the GPU at full precision from a BF12 file
+of its unquantized QAT checkpoint (`scripts/convert_gemma4_bf12.py
+CHECKPOINT --template A_GGUF_OF_IT OUT.gguf`: 18.3 GB, the bfloat16
+values as stored, none zeroed). Its matrices stay BF12 on the card
+(the GPU programs' BF12 products), and so do the head and the token rows
+(`rc_gpu_bf12_head`, `rc_gpu_embed_bf12_rows`, which the MTP drafter's
+chain reads too). On the Quadro P6000 it decodes 16.5 tok/s, 24-33 with
+the drafter, and reads prompts at about 170 tok/s. unsloth's Q4_0 file
+decodes 26.5 and 41-54 with the drafter. The 262144-token context fits
+beside it on a 24 GB card: the global layers keep keys only, about
+8.5 KB a token.
 
 Two GPUs can run one model in one process. The first card holds the dense
 weights, the cache, and the hot experts. The second card holds more
@@ -524,6 +572,8 @@ reference, and about 30 `bench_*.py` scripts.
 | `docs/LFM25_24B_PLAN.md` | LFM2.5-24B-A2B, from its BF12 and Q4_0 GGUF files. |
 | `docs/NEMOTRON_BOLT_PLAN.md`, `docs/NEMOTRON_LESSONS.md` | Nemotron 3.5 Bolt, and what that port taught. |
 | `docs/GLM53_PLAN.md` | GLM-5.3-Flash in EXL3, with its DSpark drafter. |
+| `docs/SIGMA_PLAN.md` | Nemotron-Labs-Sigma-8B, a continuous diffusion model. |
+| `docs/HY4_PLAN.md` | Hy4-flash from AngelSlim's Q4_K_M GGUF. |
 | `docs/TWO_GPU.md` | Two GPUs in one process: the expert device. |
 | `docs/MAXWELL_PLAN.md` | The Maxwell mode. |
 | `docs/MINICPM_V47_PLAN.md` | A plan for MiniCPM-V 4.7 35B-A3B. |

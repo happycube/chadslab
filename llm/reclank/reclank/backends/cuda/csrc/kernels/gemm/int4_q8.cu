@@ -1,3 +1,4 @@
+#include "rc_all.cuh"
 /* ---------- the int4 product with int8 activations ----------
  * k_gemm_q8: as k_gemm_tc2, but the rows of x are int8 with one float32
  * scale for each block of 32 values (k_quant_q8, as the Q8_0 form of
@@ -46,19 +47,6 @@ __global__ void k_quant_q8(const float *x, int8_t *q, float *sc, size_t blocks)
         sc[bi] = s2;
     }
 }
-
-/* x to the two int8 planes of the int16 form (RECLANK_INT4_Q8=16 on the
- * GPU), as kq_quant_part16 of the CPU, bit for bit: m = max |x| of each
- * block of 32, q = rint(x (16192 / m)) (at most 16192), hi = (q + 64) >> 7
- * (-126 to 127), lo = q - 128 hi (-64 to 63), s = m / 16192. A product takes
- * the int8 sums of hi and of lo and 128 sum(hi w) + sum(lo w) = sum(q w),
- * exact in int32 (|q w| summed over a block of 32 is at most 16192 * 8 * 32
- * < 2^22, so i2f_exact holds). So the hot experts of the GPU and the cold
- * ones of the CPU read the same int16 x (scripts/check_nvx_hot.py). xsum (or
- * NULL): s times the sum of the 32 values of q. (Before: s = m / 16256,
- * q = rint(x / s), hi = rint(q / 128); the same precision, not the bits of
- * the CPU.) */
-#define X2_QMAX 16192
 /* k_quant_x2 with each q made 8-bit (DeepSeek's measure of 8-bit activations:
  * 128 rint(q / 128), the rounding of the CPU's kq_round8). */
 __global__ void k_quant_x2r(const float *x, int8_t *qh, int8_t *ql, float *xs, size_t blocks)
@@ -92,9 +80,6 @@ __global__ void k_quant_x2r(const float *x, int8_t *qh, int8_t *ql, float *xs, s
     }
 }
 
-__device__ __forceinline__ void quant_x2_dev(const float *x, int8_t *qh, int8_t *ql, float *xs, float *xsum,
-                                             size_t blocks);
-
 __global__ void k_quant_x2(const float *x, int8_t *qh, int8_t *ql, float *xs, float *xsum,
                            size_t blocks)
 {
@@ -110,96 +95,12 @@ __global__ void k_quant_x2_rec(const gp_rec *rp, const int64_t *re, int k, int8_
     quant_x2_dev((const float *)(intptr_t)di(rp, re, k), qh, ql, xs, xsum, blocks);
 }
 
-__device__ __forceinline__ void quant_x2_dev(const float *x, int8_t *qh, int8_t *ql, float *xs, float *xsum,
-                                             size_t blocks)
-{
-    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    size_t bi = tid / 8;
-    int sub = threadIdx.x % 8;
-    bool live = bi < blocks;
-    float4 v = live ? *(const float4 *)(x + bi * 32 + sub * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
-    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    for (int o = 4; o > 0; o >>= 1) {
-        m = fmaxf(m, __shfl_xor_sync(RC_FULL_MASK, m, o));
-    }
-    float s2 = __fdiv_rn(m, (float)X2_QMAX);
-    float iv = m > 0.f ? __fdiv_rn((float)X2_QMAX, m) : 0.f;
-    float vv[4] = {v.x, v.y, v.z, v.w};
-    int q[4], h[4], sum = 0;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        q[k] = min(X2_QMAX, max(-X2_QMAX, __float2int_rn(__fmul_rn(vv[k], iv))));
-        h[k] = (q[k] + 64) >> 7;
-        sum += q[k];
-    }
-    for (int o = 4; o > 0; o >>= 1) {
-        sum += __shfl_xor_sync(RC_FULL_MASK, sum, o);
-    }
-    if (!live) {
-        return;
-    }
-    *(char4 *)(qh + bi * 32 + sub * 4) = make_char4((signed char)h[0], (signed char)h[1],
-                                                    (signed char)h[2], (signed char)h[3]);
-    *(char4 *)(ql + bi * 32 + sub * 4) = make_char4(
-        (signed char)(q[0] - 128 * h[0]), (signed char)(q[1] - 128 * h[1]),
-        (signed char)(q[2] - 128 * h[2]), (signed char)(q[3] - 128 * h[3]));
-    if (sub == 0) {
-        xs[bi] = s2;
-        if (xsum != NULL) {
-            xsum[bi] = s2 * (float)sum;
-        }
-    }
-}
-
-/* The int32 sum of the int16 form (k_quant_x2): mma of hi, times 128, then
- * mma of lo into the same sums. */
-__device__ __forceinline__ void mma16832_x2(int *ci, const uint32_t *ah, const uint32_t *al,
-                                            const uint32_t *b);
-
-/* The float32 value of an int32 i with |i| < 2^22, with no I2F instruction
- * (it has a low rate): the bits 0x4B400000 + i are the float 12582912 + i.
- * The subtraction is exact. */
-__device__ __forceinline__ float i2f_exact(int i)
-{
-    return __int_as_float(0x4B400000 + i) - 12582912.0f;
-}
-
-__device__ __forceinline__ void cp_async16_z(void *smem, const void *gmem, int bytes);
-
-#define Q8K 128      /* the columns of a step of k_gemm_q8: 4 blocks */
-#define Q8RB 80      /* bytes of a row of w in a step: 72 bytes, and 8 of pad */
-#define Q8NS 3       /* the buffers of k_gemm_q8 */
-#define Q8SMEM ((size_t)Q8NS * (T2M * (Q8K + 16) + T2N * Q8RB + T2M * (Q8K / 32) * 4))
-/* X2 (the int16 form): the two planes of x in each row of a step, 2 buffers */
-#define Q8SMEM_X2 ((size_t)2 * (T2M * (2 * Q8K + 16) + T2N * Q8RB + T2M * (Q8K / 32) * 4))
-
-__device__ __forceinline__ void mma16832_x2(int *ci, const uint32_t *ah, const uint32_t *al,
-                                            const uint32_t *b)
-{
-    mma16832(ci, ah, b);
-    ci[0] *= 128;
-    ci[1] *= 128;
-    ci[2] *= 128;
-    ci[3] *= 128;
-    mma16832(ci, al, b);
-}
-
-__device__ __forceinline__ void cp_async8(void *smem, const void *gmem)
-{
-#if RC_SM80
-    unsigned sa = (unsigned)__cvta_generic_to_shared(smem);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(sa), "l"(gmem));
-#else
-    *(uint2 *)smem = *(const uint2 *)gmem;
-#endif
-}
-
 /* X2: the int16 form (k_quant_x2): xq the hi plane, xl the lo plane, a row
  * of a step holds the hi values and then the lo values; 2 buffers. */
-template <int AL, int X2 = 0>
+template <int AL, int X2>
 __global__ void __launch_bounds__(256) k_gemm_q8(const int8_t *xq, const float *xs,
                                                  const uint8_t *w, float *out, int t, int rows,
-                                                 int cols, const int8_t *xl = NULL)
+                                                 int cols, const int8_t *xl)
 {
     PDL_START();
     /* NS buffers in dynamic shared memory: the copies of NS - 1 steps
@@ -363,13 +264,11 @@ __global__ void k_to_half(const float *x, __half *y, size_t n)
     }
 }
 
-#define MT_MAX 16
-
 /* k_mt_gemv with the token count NT fixed when the kernel compiles. The
  * loops over the tokens then unroll, and a lane keeps NT sums. The general
  * form keeps 16 sums and ran at about half the rate of one token. R rows a
  * warp (k_mt_int4_rows). */
-template <int NT, int R = 1, bool Q4S = false>
+template <int NT, int R, bool Q4S>
 __global__ void k_mt_gemv_n(const float *x, const uint8_t *w, float *out, int rows, int cols)
 {
     PDL_START();
@@ -443,7 +342,7 @@ __global__ void k_mt_gemv_n(const float *x, const uint8_t *w, float *out, int ro
  * is 1.4 to 1.9 times as fast (scripts/bench_mt_rows.cu; R 4 is not better
  * on most; R 2 on a matrix of 1024 rows was as often slower). One row a
  * warp still for the small matrices (mt_rows_r). */
-template <int NT, int R = 1, bool Q4S = false>
+template <int NT, int R, bool Q4S>
 __global__ void k_mt_int4_rows(const float *x, const uint8_t *w, float *out, int rows, int cols)
 {
     PDL_START();
@@ -502,12 +401,12 @@ __global__ void k_mt_int4_rows(const float *x, const uint8_t *w, float *out, int
 
 /* The rows of a warp for a group of t tokens on a matrix of rows rows
  * (k_mt_int4_rows, k_mt_gemv_n). */
-static inline int mt_rows_r(int t, int rows)
+int mt_rows_r(int t, int rows)
 {
     return t >= 2 && rows >= 2048 ? 2 : 1;
 }
 
-template <bool Q4S = false>
+template <bool Q4S>
 __global__ void k_mt_gemv(const float *x, const uint8_t *w, float *out, int t, int rows, int cols)
 {
     PDL_START();
@@ -627,7 +526,7 @@ __global__ void k_mt_bf16_rows(const float *x, const uint16_t *w, float *out, in
  * the 3090, against one row a warp: 4 rows 2 tokens 21.6 -> 16.3 ms, 4 28.0
  * -> 19.9, 5 31.7 -> 21.7 (2 rows: 16.6, 20.2, 22.8), 8 2 rows 33.7 (4: 34.7);
  * the matrices under 2048 rows the same with 1, 2 or 4. */
-static inline int mt_bf16_r(int t, int rows)
+int mt_bf16_r(int t, int rows)
 {
     static int on = -1;
     if (on < 0) {
@@ -704,48 +603,6 @@ __global__ void k_gelu_mul_rows(const gp_rec *r, const int64_t *e)
                           * DP(const float, 1)[i];
     }
 }
-
-/* The last key that query j of a GP_ATTN_QC_MT record sees: pos + lim[j]
- * when the record has the array lim (operand 16: the tokens of an image see
- * each other), else its own position pos + j. */
-__device__ __forceinline__ int64_t qc_last(const int *lim, int64_t pos, int j)
-{
-    return pos + (lim ? lim[j] : j);
-}
-
-/* The largest last key (less pos) of the queries j0 to jl. */
-__device__ __forceinline__ int qc_tile_last(const int *lim, int j0, int jl)
-{
-    int m = jl;
-    if (lim) {
-        for (int a = j0; a <= jl; ++a) {
-            m = max(m, lim[a]);
-        }
-    }
-    return m;
-}
-
-/* The attention of a group of queries over the int16 cache, as FlashAttention
- * does it. The record GP_ATTN_QC_MT:
- *
- *     q, kq, ks, vq, vs, scores, out, q_heads, kv_heads, head_dim, t, pos,
- *     base, window, lo, n, lim
- *
- * lim (optional, int32, t values) gives the last key of each query less pos
- * (qc_last). Without it query j sees the keys up to its own position.
- *
- * The cache addresses point at buffer row 0, whose position is base. Query j
- * has the position pos + j. It sees the rows of the positions pos + j -
- * window + 1 to pos + j, or from position 0 when window is 0.
- *
- * Block (h, tile) takes query head h and QT queries. Thread x keeps query
- * x / 16 and head_dim / 16 of its values, and the same values of the output.
- * The block reads KT key rows at a time to shared memory. Each thread
- * computes its part of the dot of its query with each key. The 16 threads of
- * a query add the parts with shuffles. Then each thread updates its output
- * with the online softmax. */
-#define QT 16
-#define KT 8
 
 __global__ void k_attn_qc_mt(const gp_rec *r, const int64_t *e)
 {
@@ -848,44 +705,6 @@ __global__ void k_attn_qc_mt(const gp_rec *r, const int64_t *e)
             out[((size_t)j * qh + h) * hd + d0 + u] = acc[u] * inv;
         }
     }
-}
-
-/* A faster form of k_attn_qc_mt for a large group. It uses tiles of FQ
- * queries by FK keys, as FlashAttention-2 does, but without tensor cores.
- *
- * Block (h, tile) takes query head h and FQ queries. Thread x belongs to
- * query x / 8 and to slice x % 8. For each tile of FK keys:
- *
- * 1. The scores: the block reads the queries and the keys to shared memory,
- *    64 values of each at a time. Thread (q, s) computes the scores of query
- *    q with keys s, s + 8, s + 16, and s + 24.
- * 2. The 8 threads of a query find the maximum and the sum of the tile with
- *    shuffles. They update the running maximum m and sum l.
- * 3. The values: the block reads the value rows to shared memory, 64 values
- *    at a time. Thread (q, s) keeps the output values s, s + 8, s + 16, ...
- *    of query q.
- *
- * The block has 256 threads. head_dim is 256 or 512. */
-#define FQ 32
-#define FK 32
-#define FD 64
-
-/* F32H 0: GP_ATTN_QC_MT, the int16 cache of the 26B (rows, heads, dim).
- * F32H 1: GP_ATTN_F32H, the float cache of the E4B (heads, positions, dim).
- * Its operands: q, k, v, scores, out, q_heads, kv_heads, head_dim, t, pos,
- * head_stride, window, slide. Its buffer row 0 has position 0. */
-template <int F32H>
-__device__ __forceinline__ float flash_kv(const gp_rec *r, const int64_t *e, int key,
-                                          int64_t kp, int kv, int d)
-{
-    if (F32H) {
-        const float *b = DP(const float, key ? 1 : 2);
-        return b[(size_t)kv * di(r, e, 10) + (size_t)kp * DI(7) + d];
-    }
-    size_t o = (size_t)(kp - di(r, e, 12)) * DI(8) * DI(9) + (size_t)kv * DI(9) + d;
-    const int16_t *q = DP(const int16_t, key ? 1 : 3);
-    const float *sc = DP(const float, key ? 2 : 4);
-    return (float)q[o] * sc[o / 32];
 }
 
 template <int F32H>
@@ -1052,3 +871,130 @@ __global__ void k_flash_qc_mt(const gp_rec *r, const int64_t *e)
         }
     }
 }
+
+/* The forms of this unit's template kernels that other units launch (build.py --instances). */
+template __global__ void k_flash_qc_mt<0>(gp_rec const*, long const*);
+template __global__ void k_flash_qc_mt<1>(gp_rec const*, long const*);
+template __global__ void k_gemm_q8<0, 0>(signed char const*, float const*, unsigned char const*, float*, int, int, int, signed char const*);
+template __global__ void k_gemm_q8<0, 1>(signed char const*, float const*, unsigned char const*, float*, int, int, int, signed char const*);
+template __global__ void k_gemm_q8<1, 0>(signed char const*, float const*, unsigned char const*, float*, int, int, int, signed char const*);
+template __global__ void k_gemm_q8<1, 1>(signed char const*, float const*, unsigned char const*, float*, int, int, int, signed char const*);
+template __global__ void k_mt_bf16_rows<2, 1>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<2, 2>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<2, 4>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<3, 1>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<3, 2>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<3, 4>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<4, 1>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<4, 2>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<4, 4>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<5, 1>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<5, 2>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<5, 4>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<6, 1>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<6, 2>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<6, 4>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<7, 1>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<7, 2>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<7, 4>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<8, 1>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<8, 2>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_bf16_rows<8, 4>(float const*, unsigned short const*, float*, int, int);
+template __global__ void k_mt_gemv<false>(float const*, unsigned char const*, float*, int, int, int);
+template __global__ void k_mt_gemv<true>(float const*, unsigned char const*, float*, int, int, int);
+template __global__ void k_mt_gemv_n<1, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<1, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<1, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<1, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<10, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<10, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<10, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<10, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<11, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<11, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<11, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<11, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<12, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<12, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<12, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<12, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<13, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<13, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<13, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<13, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<14, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<14, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<14, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<14, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<15, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<15, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<15, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<15, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<16, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<16, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<16, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<16, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<2, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<2, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<2, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<2, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<3, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<3, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<3, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<3, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<4, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<4, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<4, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<4, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<5, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<5, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<5, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<5, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<6, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<6, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<6, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<6, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<7, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<7, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<7, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<7, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<8, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<8, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<8, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<8, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<9, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<9, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<9, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_gemv_n<9, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<1, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<1, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<1, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<1, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<2, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<2, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<2, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<2, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<3, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<3, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<3, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<3, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<4, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<4, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<4, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<4, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<5, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<5, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<5, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<5, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<6, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<6, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<6, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<6, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<7, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<7, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<7, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<7, 2, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<8, 1, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<8, 1, true>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<8, 2, false>(float const*, unsigned char const*, float*, int, int);
+template __global__ void k_mt_int4_rows<8, 2, true>(float const*, unsigned char const*, float*, int, int);

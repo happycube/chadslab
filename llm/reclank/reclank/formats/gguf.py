@@ -27,6 +27,7 @@ import types
 
 import numpy as np
 
+from reclank.core import ops
 from reclank.core.ops import to_bf16
 
 # The GGML data types.
@@ -83,7 +84,10 @@ MXF8 = 66
 # steps, then their float16 scales). Not in a file: the weightkeeper holds the Q4_0 matrices of a Gemma 4
 # file so (reclank/models/qwen/keep.py layout_gguf), the only copy of them in memory.
 Q4X = 54
-_ROW_BYTES = {NV4: lambda cols: (cols // 2 + cols // 16 + 4 + 15) // 16 * 16,
+# ggml's F8_E4M3 (llama.cpp PR 32517: Hy4-flash's Engram table): one OCP E4M3 code a value, no scale
+F8_E4M3 = 43
+_ROW_BYTES = {F8_E4M3: lambda cols: cols,
+              NV4: lambda cols: (cols // 2 + cols // 16 + 4 + 15) // 16 * 16,
               MXF8: lambda cols: (cols + cols // 32 + 15) // 16 * 16,
               E4M3_ROWS: lambda cols: cols,
               NVX: lambda cols: cols // 32 * 18 + 1,
@@ -118,7 +122,7 @@ _TYPE_NAME = {
     Q5_0: "Q5_0", Q5_1: "Q5_1", Q8_0: "Q8_0", Q8_1: "Q8_1", Q6_K: "Q6_K",
     Q4_K: "Q4_K", Q5_K: "Q5_K", Q3_K: "Q3_K", IQ4_NL: "IQ4_NL", IQ4_XS: "IQ4_XS", IQ3_S: "IQ3_S", IQ3_XXS: "IQ3_XXS", Q2_K: "Q2_K",
     IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ2_S: "IQ2_S", IQ1_S: "IQ1_S", IQ1_M: "IQ1_M", NV4: "NV4", NVX: "NVX", E4M3_ROWS: "E4M3_ROWS",
-    RQ8_0: "RQ8_0", RQ6_K: "RQ6_K", RQ4_K: "RQ4_K", RQ5_K: "RQ5_K", BF12: "BF12", F20: "F20", Q4X: "Q4X",
+    F8_E4M3: "F8_E4M3", RQ8_0: "RQ8_0", RQ6_K: "RQ6_K", RQ4_K: "RQ4_K", RQ5_K: "RQ5_K", BF12: "BF12", F20: "F20", Q4X: "Q4X",
 }
 
 # The NumPy dtype of one block for the implemented types.
@@ -895,9 +899,21 @@ class GGUF:
         return np.frombuffer(self._mm, dtype=dt, count=nblk,
                              offset=self._base + off + first * dt.itemsize)
 
+    def _bf12_rows(self, hf_name, start=0, stop=None):
+        """The bfloat16 bits (uint16, rows x cols) of rows start to stop of a BF12 matrix."""
+        from reclank.backends.cpu import cops
+        raw, dims, _t = self.raw(self._gguf(hf_name))
+        cols, rows = int(dims[0]), int(np.prod(dims[1:]))
+        stop = rows if stop is None else stop
+        rb = _ROW_BYTES[BF12](cols)
+        return cops.kq_bf12_to_bf16(raw[start * rb:stop * rb], stop - start, cols)
+
     def get(self, hf_name, dtype=np.float32):
         """Return one tensor as a float32 array in the runtime shape."""
         dims, t, _o = self.tensors[self._gguf(hf_name)]
+        if t == BF12:
+            arr = ops.bf16_to_f32(self._bf12_rows(hf_name)).reshape(tuple(reversed(dims)))
+            return arr if dtype is None or arr.dtype == np.dtype(dtype) else arr.astype(dtype)
         count = int(np.prod(dims))
         bv, _bb = _BLOCK[t]
         nblk = count // bv
@@ -914,6 +930,8 @@ class GGUF:
         at once. Then the float32 data stays in the cache.
         """
         dims, t, _o = self.tensors[self._gguf(hf_name)]
+        if t == BF12:
+            return self._bf12_rows(hf_name).reshape(tuple(reversed(dims)))
         if t != Q6_K:
             return to_bf16(self.get(hf_name))
         nb = int(np.prod(dims)) // 256
@@ -966,6 +984,9 @@ class GGUF:
         dims, t, _o = self.tensors[self._gguf(hf_name)]
         if len(dims) != 2:
             raise ValueError("%s is not 2-D" % hf_name)
+        if t == BF12:
+            arr = ops.bf16_to_f32(self._bf12_rows(hf_name, start, stop))
+            return arr if dtype is None or arr.dtype == np.dtype(dtype) else arr.astype(dtype)
         shape = tuple(reversed(dims))
         bv, _bb = _BLOCK[t]
         nblk_row = shape[-1] // bv
@@ -1185,6 +1206,11 @@ _BPE_PRE = {
     # Qwen3.8-27B GGUF files have no tokenizer.json beside them)
     "qwen35": (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+"
                r"[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", False, {"type": "NFC"}),
+    # Hy4-flash (llama.cpp's hy_v4; tencent/Hy4-flash tokenizer.json): three isolated splits in turn
+    # (digits by 3, runs of CJK and kana, then the words), no normalizer
+    "hy_v4": ((r"\p{N}{1,3}", "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+               r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+|"
+               r" ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"), False, {"type": "Sequence", "normalizers": []}),
 }
 
 
@@ -1206,7 +1232,8 @@ def bpe_tokenizer_data(g):
                          if i < types.size and int(types[i]) in (3, 4)],
         "normalizer": pre[2] if len(pre) > 2 else None,
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": pre[0]}, "behavior": "Isolated", "invert": False},
+            {"type": "Split", "pattern": {"Regex": r}, "behavior": "Isolated", "invert": False}
+            for r in (pre[0] if isinstance(pre[0], tuple) else (pre[0],))] + [
             {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}]},
         "bos_token": tokens[int(bos)] if bos is not None else "",
     }

@@ -101,7 +101,504 @@ static int gg_side_init(void)
     return 0;
 }
 
+/* The branch of a program (GP_F_SIDE, GP_F_JOIN): from the first side record the stream's event, gg_br_s
+ * waits for it, and the side records launch on gg_br_s (the thread's stream set to it for their launch;
+ * their int8 x in kqx2, no int8 x of the launch before); a record with GP_F_JOIN, or the end of a segment
+ * (gg_br_close), makes the stream wait for gg_br_s. In a graph: a branch of the capture. gg_br_s has the
+ * highest priority (the graphs use the nodes' priorities): its blocks go first as the SMs free up, the
+ * stream's fill the rest. Hy4-flash: the attention's chain of small kernels on the branch, attn_gate (65 us
+ * of a step's layer on the 3090, all the SMs) beside it; at the same priority attn_gate's blocks, launched
+ * first, held every SM until it was nearly done. RECLANK_GPU_BRANCH=0: the side records on the stream. */
+static __thread int gg_br_open, gg_br_ep;
+static __thread cudaEvent_t gg_br_fork, gg_br_join;
+static __thread cudaStream_t gg_br_s;
+
+static int gg_branch_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_BRANCH");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
+static int gg_br_close(void)
+{
+    if (gg_br_open) {
+        gg_br_open = 0;
+        CK(cudaEventRecord(gg_br_join, gg_br_s));
+        CK(cudaStreamWaitEvent(gg_stream, gg_br_join, 0));
+    }
+    return 0;
+}
+
+/* The rows of a window of the sort of a GP_KQ_GROUP_MOE of P pairs on the tensor cores (RECLANK_GPU_MOE_WIN,
+ * rows; 0: P), or P: on a GPU with the tensor cores, the records with no shared expert, not KQ_NVX
+ * (FP4-Local's A4) or MUL1 (their own windows, e3_win). Their act, act2 and de have these rows (gpu35 _pair_rows, rc_gpu_qmoe_win): a
+ * mixed group of 4096 rows of Hy4-flash had 69632 pairs, 1.71 GB of them (the most of its 1.88 GB arena),
+ * in windows of about 12288 rows 0.3 GB. */
+static int64_t qmoe_win(int64_t P, int gtype, int dtype, int has_shared)
+{
+    static int64_t rows = -1;
+    if (rows < 0) {
+        const char *v = getenv("RECLANK_GPU_MOE_WIN");
+        rows = v != NULL ? atoll(v) : 12288;
+    }
+    /* (a GPU with the tensor cores: such a record takes k_qmoe_*_tc or the float32 k_qmoe_gu, k_qmoe_dn,
+     * both in windows; not the dp4a tiles of a GPU without them) */
+    if (rows <= 0 || P <= rows || has_shared || !gg_caps.tc || gtype == KQ_NVX || dtype == KQ_NVX ||
+        kq_e3_k(gtype) || kq_e3_k(dtype)) {
+        return P;
+    }
+    int64_t nw = (P + rows - 1) / rows;
+    return ((P + nw - 1) / nw + 63) / 64 * 64;
+}
+
+extern "C" int64_t rc_gpu_qmoe_win(int64_t P, int gtype, int dtype, int has_shared)
+{
+    return qmoe_win(P, gtype, dtype, has_shared);
+}
+
+static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const int64_t *denv);
+
+/* the most records a kernel runs for those after it (gg_skip) */
+#define GG_SKIP_MAX 12
+
+/* 1 when GP_KQ_LINEAR record r goes to k_kq_linear_bf12 (gg_launch_rec's choice for KQ_BF12 rows of a step or
+ * a small group: not the tensor cores, not the split nor the head's kernels) */
+static int bf12_cc(const gp_rec *r)
+{
+    int bad = 0;
+    if (r->op != GP_KQ_LINEAR || (r->flags & (GP_F_SIDE | GP_F_JOIN))) {
+        return 0;
+    }
+    const int64_t ty = hlit(r, 5, &bad), rows = hlit(r, 6, &bad), cols = hlit(r, 7, &bad), t = hlit(r, 8, &bad);
+    if (bad || ty != KQ_BF12 || t < 1 || t > 8 || cols % 32 != 0 || !bf16_nt_on() ||
+        (kq_split_on() && cols >= 8192) || (t >= 2 && rows >= 16384)) {
+        return 0;
+    }
+    const int tc = bt_on() && bt_shape((int)ty, (int)rows, (int)cols) && !(t == 1 && rows <= 4096 && cols <= 4096) &&
+                   !(cols >= 4096 && rows >= 16384);
+    return !tc;
+}
+
+/* The batch of k_kq_linear_bf12_n from record r (bf12_cc): r and the records after it of bf12_cc with its
+ * tokens, each x apart from the outs before it and each out apart from every x and out before (so one
+ * launch gives each record's values). Returns their count (0: r alone, k_kq_linear_bf12) and their blocks in
+ * *blocks. RECLANK_GPU_BF12_BATCH=0: none. */
+static int bf12_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_BF12_BATCH");
+        on = !(v && v[0] == '0');
+    }
+    if (!on || g == NULL || !bf12_cc(r)) {
+        return 0;
+    }
+    int bad = 0;
+    const int64_t t = hlit(r, 8, &bad);
+    uintptr_t xs[GG_SKIP_MAX + 1], xe[GG_SKIP_MAX + 1], os[GG_SKIP_MAX + 1], oe[GG_SKIP_MAX + 1];
+    int n = 0;
+    int64_t nb = 0;
+    for (const gp_rec *q = r; q < g->hcode + g->n_code && n <= GG_SKIP_MAX; ++q) {
+        if (!bf12_cc(q) || hlit(q, 8, &bad) != t) {
+            break;
+        }
+        const uintptr_t x0 = (uintptr_t)hi(q, g->henv, 3), x1 = x0 + (uintptr_t)(t * hlit(q, 7, &bad) * 4);
+        const uintptr_t o0 = (uintptr_t)hi(q, g->henv, 9), o1 = o0 + (uintptr_t)(t * hlit(q, 6, &bad) * 4);
+        int clash = 0;
+        for (int k = 0; k < n; ++k) {
+            clash |= (x0 < oe[k] && os[k] < x1) || (o0 < oe[k] && os[k] < o1) || (o0 < xe[k] && xs[k] < o1);
+        }
+        if (clash || bad) {
+            break;
+        }
+        xs[n] = x0, xe[n] = x1, os[n] = o0, oe[n] = o1;
+        nb += cdiv(hlit(q, 6, &bad), KQ_RPB);
+        ++n;
+    }
+    if (n < 2 || bad) {
+        return 0;
+    }
+    *blocks = (unsigned)nb;
+    return n;
+}
+
+/* 1 when record r is one row that k_ink_chain runs (its own kernel's checks); start: an Inkling record (a
+ * chain starts there) */
+static int ink_chain_ok(const gp_rec *r, int start)
+{
+    int bad = 0;
+    if (r->flags & (GP_F_SIDE | GP_F_JOIN | GP_F_LAYER_END)) {
+        return 0;
+    }
+    int ok = 0;
+    switch (r->op) {
+    case GP_INK_CONV: {
+        const int64_t C = hlit(r, 7, &bad), heads = hlit(r, 8, &bad);
+        ok = hlit(r, 6, &bad) == 1 && C <= INK_CONV_MAXC && !(hlit(r, 11, &bad) != 0 && heads > 64) &&
+             !(hlit(r, 10, &bad) == 1 && r->tag[1] == GP_T_NONE);
+        break;
+    }
+    case GP_INK_ATTN_RES:
+        ok = hlit(r, 6, &bad) == 1 && hlit(r, 2, &bad) + 1 <= INK_AR_MAXS && hlit(r, 5, &bad) <= INK_AR_MAXQ &&
+             hlit(r, 5, &bad) >= 1;
+        break;
+    case GP_INK_RMSCAT:
+        ok = hlit(r, 3, &bad) == 1;
+        break;
+    case GP_INK_QR:
+        ok = hlit(r, 5, &bad) == 1 && hlit(r, 7, &bad) % 32 == 0 && hlit(r, 7, &bad) <= 128 && hlit(r, 8, &bad) <= 32;
+        break;
+    case GP_INK_GATE_MIX:
+        ok = hlit(r, 5, &bad) <= 65536;
+        break;
+    case GP_RMS_NORM:
+        ok = !start && hlit(r, 3, &bad) == 1;
+        break;
+    case GP_ADD:
+    case GP_SIGMUL:
+        ok = !start && hlit(r, 3, &bad) <= 65536;
+        break;
+    case GP_COPY:
+        ok = !start && hlit(r, 2, &bad) <= 262144;
+        break;
+    default:
+        break;
+    }
+    return ok && !bad;
+}
+
+/* The chain of k_ink_chain from record r: r (an Inkling record) and the records after it of ink_chain_ok (not a
+ * layer's first: a chained layer's graph ends before it). Returns their count (below 2: none). RECLANK_GPU_INK_CHAIN
+ * = 0: none. */
+static int ink_chain(const gg_prog *g, const gp_rec *r)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_INK_CHAIN");
+        on = !(v && v[0] == '0');
+    }
+    if (!on || g == NULL || !ink_chain_ok(r, 1)) {
+        return 0;
+    }
+    int n = 1;
+    for (const gp_rec *q = r + 1; q < g->hcode + g->n_code && n <= GG_SKIP_MAX; ++q, ++n) {
+        if ((q->flags & GP_F_LAYER) || !ink_chain_ok(q, 0)) {
+            break;
+        }
+    }
+    return n >= 2 ? n : 0;
+}
+
+/* The records of k_ink_resn from r, a step's [GP_INK_CONV] [GP_ADD] [GP_COPY].. [GP_INK_ATTN_RES [norm]..]: the conv
+ * static with no norm to rows; the add of its out (its out the partial P); the copies of P; the attention
+ * residual of P (one row, at most INK_AR_MAXQ queries); the norms of its queries' outputs (GP_RMS_NORM, or
+ * GP_INK_RMSCAT with a message apart from them). A conv or an attention residual there; no conv nor add: P the
+ * first copy's source, or the attention residual's partial. The roles in m[4] (cv, ad, nc, nn; nn -1: no
+ * attention residual). Returns the count (0: none). RECLANK_GPU_INK_RESN=0: none. */
+static int ink_resn(const gg_prog *g, const gp_rec *r, int *m)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_INK_RESN");
+        on = !(v && v[0] == '0');
+    }
+    if (!on || g == NULL) {
+        return 0;
+    }
+    int bad = 0;
+    const gp_rec *end = g->hcode + g->n_code, *q = r;
+    const int64_t f = GP_F_SIDE | GP_F_JOIN | GP_F_LAYER_END;
+#define RN_FL(q) (((q)->flags & f) || ((q) > r && ((q)->flags & GP_F_LAYER)))
+    int cv = 0, ad = 0, nc = 0, nn = -1;
+    int64_t P = 0, H = 0;
+    if (q < end && q->op == GP_INK_CONV && !RN_FL(q) && hlit(q, 6, &bad) == 1 && hlit(q, 10, &bad) == 0 &&
+        hlit(q, 11, &bad) == 0 && hlit(q, 14, &bad) == 0 &&
+        (q->tag[1] == GP_T_NONE || hi(q, g->henv, 1) == 0) && hlit(q, 7, &bad) <= INK_RN_P * INK_RN_T) {
+        cv = 1;
+        H = hlit(q, 7, &bad);
+        P = hi(q, g->henv, 4);
+        ++q;
+        if (q < end && q->op == GP_ADD && !RN_FL(q) && hlit(q, 3, &bad) == H &&
+            (hi(q, g->henv, 0) == P || hi(q, g->henv, 1) == P)) {
+            ad = 1;
+            P = hi(q, g->henv, 2);
+            ++q;
+        }
+    }
+    if (!cv && q < end && q->op == GP_COPY && !RN_FL(q)) {
+        /* (copies first: P their source, an attention residual of P must follow) */
+        H = hlit(q, 2, &bad) / 4;
+        P = hi(q, g->henv, 0);
+    }
+    while (q < end && q->op == GP_COPY && !RN_FL(q) && nc < 4 && (cv || nc > 0 || q == r) && H > 0 &&
+           hlit(q, 2, &bad) == H * 4 && hi(q, g->henv, 0) == P) {
+        ++nc;
+        ++q;
+    }
+    if (q < end && q->op == GP_INK_ATTN_RES && !RN_FL(q) && hlit(q, 6, &bad) == 1 &&
+        hlit(q, 2, &bad) + 1 <= INK_AR_MAXS && hlit(q, 5, &bad) >= 1 && hlit(q, 5, &bad) <= INK_AR_MAXQ &&
+        hlit(q, 7, &bad) <= INK_RN_P * INK_RN_T && ((cv || nc) ? hlit(q, 7, &bad) == H && hi(q, g->henv, 3) == P : 1)) {
+        H = hlit(q, 7, &bad);
+        const int64_t nq = hlit(q, 5, &bad), ao = hi(q, g->henv, 4), os = hlit(q, 9, &bad);
+        ++q;
+        nn = 0;
+        while (q < end && !RN_FL(q) && nn < INK_AR_MAXQ && !bad) {
+            const int64_t x = hi(q, g->henv, 0);
+            const int qi = os > 0 && x >= ao && (x - ao) % (os * 4) == 0 ? (int)((x - ao) / (os * 4)) : -1;
+            if (qi < 0 || qi >= nq) {
+                break;
+            }
+            if (q->op == GP_RMS_NORM && hlit(q, 3, &bad) == 1 && hlit(q, 4, &bad) == H) {
+                ++nn;
+                ++q;
+            } else if (q->op == GP_INK_RMSCAT && hlit(q, 3, &bad) == 1 && hlit(q, 4, &bad) == H &&
+                       !(hi(q, g->henv, 1) >= ao && hi(q, g->henv, 1) < ao + nq * os * 4)) {
+                ++nn;
+                ++q;
+            } else {
+                break;
+            }
+        }
+    } else if (!cv) {
+        return 0;
+    }
+#undef RN_FL
+    const int n = (int)(q - r);
+    if (bad || n > GG_SKIP_MAX + 1 || (n < 2 && nn < 0)) {
+        return 0;
+    }
+    m[0] = cv, m[1] = ad, m[2] = nc, m[3] = nn;
+    return n;
+}
+
+/* 1 when GP_KQ_LINEAR q is a few long KQ_BF12 rows of one token that k_ink_down_n takes (Inkling's message gates'
+ * downs: rows <= 256, 4096 < cols <= 512 INK_DN_W; the tensor cores' k_kq_bf12_tc took them, 7.6 us each) */
+static int ink_down_ok(const gp_rec *q)
+{
+    int bad = 0;
+    if (q->op != GP_KQ_LINEAR || (q->flags & (GP_F_SIDE | GP_F_JOIN))) {
+        return 0;
+    }
+    const int64_t cols = hlit(q, 7, &bad);
+    return hlit(q, 5, &bad) == KQ_BF12 && hlit(q, 8, &bad) == 1 && hlit(q, 6, &bad) <= 256 && cols > 4096 &&
+           cols <= 512 * INK_DN_W && cols % 32 == 0 && !bad;
+}
+
+/* The batch of k_ink_down_n from r (Inkling's: gg_moe_rot bit 16; RECLANK_GPU_INK_DOWN=0 none): r and the records
+ * after it of ink_down_ok with its columns, apart (bf12_batch's rule). Returns their count (0: none); *blocks and
+ * *warps the launch's. */
+static int ink_down_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks, unsigned *warps)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_INK_DOWN");
+        on = !(v && v[0] == '0');
+    }
+    if (!on || g == NULL || !(gg_moe_rot & 16) || !ink_down_ok(r)) {
+        return 0;
+    }
+    int bad = 0;
+    const int64_t cols = hlit(r, 7, &bad);
+    uintptr_t xs[GG_SKIP_MAX + 1], xe[GG_SKIP_MAX + 1], os[GG_SKIP_MAX + 1], oe[GG_SKIP_MAX + 1];
+    int n = 0;
+    int64_t nb = 0;
+    for (const gp_rec *q = r; q < g->hcode + g->n_code && n <= GG_SKIP_MAX; ++q) {
+        if (!ink_down_ok(q) || hlit(q, 7, &bad) != cols || (q > r && (q->flags & GP_F_LAYER))) {
+            break;
+        }
+        const uintptr_t x0 = (uintptr_t)hi(q, g->henv, 3), x1 = x0 + (uintptr_t)(cols * 4);
+        const uintptr_t o0 = (uintptr_t)hi(q, g->henv, 9), o1 = o0 + (uintptr_t)(hlit(q, 6, &bad) * 4);
+        int clash = 0;
+        for (int k = 0; k < n; ++k) {
+            clash |= (x0 < oe[k] && os[k] < x1) || (o0 < oe[k] && os[k] < o1) || (o0 < xe[k] && xs[k] < o1);
+        }
+        if (clash || bad) {
+            break;
+        }
+        xs[n] = x0, xe[n] = x1, os[n] = o0, oe[n] = o1;
+        nb += cdiv(hlit(q, 6, &bad), INK_DN_R);
+        ++n;
+    }
+    if (n < 1 || bad) {
+        return 0;
+    }
+    *blocks = (unsigned)nb;
+    *warps = (unsigned)cdiv(cols, 512);
+    return n;
+}
+
+/* RECLANK_GPU_INK_QMOE=0: Inkling's prompt rows of KQ_NVX experts on the float32 products (not k_ink_qmoe_x2) */
+static int ink_qmoe_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_INK_QMOE");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
+/* RECLANK_GPU_INK_NVX=0: Inkling's KQ_NVX experts on k_kqh_nvx_q (not k_ink_nvx) */
+static int ink_nvx_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_INK_NVX");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
+/* 1 when GP_KQ_LINEAR r is a step's float32 router (k_kq_linear's: at most 4 x 32 rows) and the record after it
+ * the GP_ROUTER_SIG of its logits that k_router_sig takes (k_ink_router). RECLANK_GPU_INK_ROUTER=0: no. */
+static int ink_router_ok(const gg_prog *g, const gp_rec *r)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_INK_ROUTER");
+        on = !(v && v[0] == '0');
+    }
+    int bad = 0;
+    const gp_rec *q = r + 1;
+    if (!on || g == NULL || q >= g->hcode + g->n_code || q->op != GP_ROUTER_SIG ||
+        ((r->flags | q->flags) & (GP_F_SIDE | GP_F_JOIN | GP_F_LAYER_END)) || (q->flags & GP_F_LAYER)) {
+        return 0;
+    }
+    const int64_t rows = hlit(r, 6, &bad);
+    return hlit(r, 5, &bad) == KQ_F32 && hlit(r, 8, &bad) == 1 && rows <= 128 && hlit(r, 7, &bad) < 8192 &&
+           hi(q, g->henv, 0) == hi(r, g->henv, 9) && hlit(q, 1, &bad) == 1 && hlit(q, 2, &bad) == rows &&
+           hlit(q, 3, &bad) <= 32 && q->tag[9] == GP_T_NONE && q->tag[10] == GP_T_NONE && !bad;
+}
+
+/* The records of k_ink_mixn from r: a step's GP_INK_GATE_MIX.. (one row each; at most INK_AR_MAXQ) then
+ * GP_RMS_NORM.. each of a mix's out (at most INK_AR_MAXQ). The counts in m[2]; returns their sum (0: none). */
+static int ink_mixn(const gg_prog *g, const gp_rec *r, int *m)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_INK_RESN");
+        on = !(v && v[0] == '0');
+    }
+    if (!on || g == NULL || r->op != GP_INK_GATE_MIX) {
+        return 0;
+    }
+    int bad = 0;
+    const gp_rec *end = g->hcode + g->n_code, *q = r;
+    const int64_t f = GP_F_SIDE | GP_F_JOIN | GP_F_LAYER_END;
+    const int64_t H = hlit(r, 5, &bad);
+    int na = 0, nn = 0;
+    int64_t outs[INK_AR_MAXQ];
+    while (q < end && q->op == GP_INK_GATE_MIX && !(q->flags & f) && !(q > r && (q->flags & GP_F_LAYER)) &&
+           na < INK_AR_MAXQ && hlit(q, 5, &bad) == H) {
+        outs[na++] = hi(q, g->henv, 4);
+        ++q;
+    }
+    while (q < end && q->op == GP_RMS_NORM && !(q->flags & (f | GP_F_LAYER)) && nn < INK_AR_MAXQ &&
+           hlit(q, 3, &bad) == 1 && hlit(q, 4, &bad) == H) {
+        int hit = 0;
+        for (int a = 0; a < na; ++a) {
+            hit |= hi(q, g->henv, 0) == outs[a];
+        }
+        if (!hit) {
+            break;
+        }
+        ++nn;
+        ++q;
+    }
+    if (bad || nn == 0 || H > INK_RN_P * INK_RN_T) {
+        return 0;
+    }
+    m[0] = na, m[1] = nn;
+    return na + nn;
+}
+
+/* 1 when the records r .. r + n - 1 of k_ink_chain are apart (each one's arrays none of the others'): GP_INK_QR
+ * and GP_INK_CONV to the cache only (their pointers: x, the state, the out; q and r) */
+static int ink_chain_apart(const gg_prog *g, const gp_rec *r, int n)
+{
+    int64_t p[GG_SKIP_MAX + 1][3];
+    for (int k = 0; k < n; ++k) {
+        const gp_rec *q = r + k;
+        int bad = 0;
+        if (q->op == GP_INK_QR) {
+            p[k][0] = hi(q, g->henv, 0), p[k][1] = hi(q, g->henv, 1), p[k][2] = -1;
+        } else if (q->op == GP_INK_CONV && hlit(q, 14, &bad) == 1 && !bad) {
+            p[k][0] = hi(q, g->henv, 0), p[k][1] = hi(q, g->henv, 3), p[k][2] = hi(q, g->henv, 4);
+        } else {
+            return 0;
+        }
+    }
+    for (int a = 0; a < n; ++a) {
+        for (int b = 0; b < n; ++b) {
+            for (int i = 0; i < 3 && a != b; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    if (p[a][i] != -1 && p[a][i] == p[b][j]) {
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const int64_t *denv)
+{
+    if ((r->flags & GP_F_JOIN) && gg_br_close() != 0) {
+        return -1;
+    }
+    if (!(r->flags & GP_F_SIDE) || g == NULL || g->kqx2 == NULL || !gg_branch_on()) {
+        if (!gg_br_open) {
+            return gg_launch_rec(g, r, dr, denv);
+        }
+        /* a record of the stream beside the branch: its products (k_kq_ft) in a grid of at most
+         * RECLANK_GPU_BRANCH_BLOCKS blocks an SM (4: a third of an SM of the 3090), each block taking its
+         * rows in turn, so the branch's kernels find room on every SM (with the full grid, the blocks of
+         * attn_gate held every SM and each kernel of the branch waited for one to end) */
+        static int per_sm = -1;
+        if (per_sm < 0) {
+            const char *v = getenv("RECLANK_GPU_BRANCH_BLOCKS");
+            per_sm = v ? atoi(v) : 4;
+        }
+        kq_ft_grid_cap = per_sm > 0 ? (unsigned)(per_sm * (gg_caps.sm_count > 0 ? gg_caps.sm_count : 1)) : 0;
+        const int rc = gg_launch_rec(g, r, dr, denv);
+        kq_ft_grid_cap = 0;
+        return rc;
+    }
+    if (gg_br_s == NULL || gg_br_ep != gg_epoch) {
+        int lo = 0, hi_ = 0;
+        CK(cudaDeviceGetStreamPriorityRange(&lo, &hi_));
+        CK(cudaStreamCreateWithPriority(&gg_br_s, cudaStreamNonBlocking, hi_));
+        CK(cudaEventCreateWithFlags(&gg_br_fork, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&gg_br_join, cudaEventDisableTiming));
+        gg_br_ep = gg_epoch;
+    }
+    if (!gg_br_open) {
+        CK(cudaEventRecord(gg_br_fork, gg_stream));
+        CK(cudaStreamWaitEvent(gg_br_s, gg_br_fork, 0));
+        gg_br_open = 1;
+    }
+    gg_prog gs = *g;
+    gs.kqx = g->kqx2;
+    if (g->xh2 != NULL) {
+        gs.xh = g->xh2;
+    }
+    gg_qx_src = NULL;
+    const cudaStream_t ts = gg_tstream;
+    const int te = gg_tstream_ep;
+    gg_tstream = gg_br_s;
+    gg_tstream_ep = gg_epoch;
+    const int rc = gg_launch_rec(&gs, r, dr, denv);
+    gg_tstream = ts;
+    gg_tstream_ep = te;
+    return rc;
+}
+
+static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const int64_t *denv)
 {
     int bad = 0;
     cudaStream_t s = gg_stream;
@@ -113,7 +610,7 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
     const float *qx_src = gg_qx_src;
     size_t qx_n = gg_qx_n;
     gg_qx_src = NULL;
-    if (gg_skip != NULL && r <= gg_skip && r > gg_skip - 4) {
+    if (gg_skip != NULL && r <= gg_skip && r > gg_skip - (GG_SKIP_MAX + 1)) {
         /* (the records up to gg_skip, which a kernel before ran) */
         if (r == gg_skip) {
             gg_skip = NULL;
@@ -121,6 +618,42 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
         return 0;
     }
     gg_skip = NULL;
+    {
+        int m[4];
+        if (int nr = ink_resn(g, r, m)) {
+            /* a step's conv, add, copies, attention residual and norms in one pass (k_ink_resn) */
+            k_ink_resn<<<INK_RN_P, INK_RN_T, 0, s>>>(dr, denv, m[0], m[1], m[2], m[3]);
+            gg_skip = r + nr - 1;
+            return 0;
+        }
+        unsigned db = 0, dw = 0;
+        if (int nd = ink_down_batch(g, r, &db, &dw)) {
+            /* a step's message-gate downs (few long BF12 rows) in one launch (k_ink_down_n) */
+            k_ink_down_n<<<db, 32 * dw, 0, s>>>(dr, denv, nd);
+            gg_skip = nd > 1 ? r + nd - 1 : NULL;
+            return 0;
+        }
+        if (r->op == GP_KQ_LINEAR && ink_router_ok(g, r)) {
+            /* a step's float32 router and its choices in one launch (k_ink_router; their kernels' bits) */
+            k_ink_router<<<(unsigned)cdiv(hlit(r, 6, &bad), KQ_RPB), 32 * KQ_RPB, 0, s>>>(dr, denv, dr + 1);
+            gg_skip = r + 1;
+            return 0;
+        }
+        if (int nr = ink_mixn(g, r, m)) {
+            /* a step's gate mixes and their norms in one pass (k_ink_mixn) */
+            k_ink_mixn<<<INK_RN_P, INK_RN_T, 0, s>>>(dr, denv, m[0], m[1]);
+            gg_skip = r + nr - 1;
+            return 0;
+        }
+    }
+    if (int nc = ink_chain(g, r)) {
+        /* a step's row records of Inkling in one block (k_ink_chain), or records apart from one another a
+         * block each */
+        const unsigned gb = ink_chain_apart(g, r, nc) ? (unsigned)nc : 1u;
+        k_ink_chain<<<gb, INK_AR_T, 0, s>>>(dr, denv, nc);
+        gg_skip = r + nc - 1;
+        return 0;
+    }
     switch (r->op) {
     /* ---- the media encoders: the operands of bf16_linear.c gp_step ---- */
     case GP_ENC_LINEAR: {
@@ -467,7 +1000,7 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
         int t = (int)hlit(r, 6, &bad), heads = (int)hlit(r, 7, &bad);
         int kvh = (int)hlit(r, 8, &bad), hd = (int)hlit(r, 9, &bad);
         float *part = r->tag[10] != GP_T_NONE ? (float *)(intptr_t)hi(r, g->henv, 10) : NULL;
-        if (hd != 256 && hd != 512) {
+        if (hd != 128 && hd != 256 && hd != 512) {
             bad = 1;
         } else if (t > 0 && part != NULL && dg_attn_tile_on()) {
             dg_attn_tiled((const float *)(intptr_t)hi(r, g->henv, 0), (const float *)(intptr_t)hi(r, g->henv, 1),
@@ -508,6 +1041,15 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
             k_dg_split<<<(unsigned)((P + 255) / 256), 256, 0, s>>>((const int *)(intptr_t)hi(r, g->henv, 0),
                                                                     (const int *)(intptr_t)hi(r, g->henv, 1),
                                                                     (int *)(intptr_t)hi(r, g->henv, 2), P);
+        }
+        break;
+    }
+    case GP_SG_MEAN: {
+        /* p, E, out, part, t, vocab, ed */
+        if (sg_mean((const float *)(intptr_t)hi(r, g->henv, 0), (const float *)(intptr_t)hi(r, g->henv, 1),
+                    (float *)(intptr_t)hi(r, g->henv, 2), (float *)(intptr_t)hi(r, g->henv, 3),
+                    (int)hlit(r, 4, &bad), (int)hlit(r, 5, &bad), (int)hlit(r, 6, &bad), s) != 0) {
+            bad = 1;
         }
         break;
     }
@@ -1270,7 +1812,8 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
         attn_launch(g, r, dr, denv, &bad);
         break;
     case GP_HOT_SPLIT:
-        k_hot_split<<<1, 1, 0, s>>>(dr, denv);
+        /* (a warp, hot_split_warp, for top_k <= 32; RECLANK_GPU_HOT_SPLIT1=1: the loop of one thread) */
+        k_hot_split<<<1, hlit(r, 5, &bad) <= 32 && !getenv("RECLANK_GPU_HOT_SPLIT1") ? 32u : 1u, 0, s>>>(dr, denv);
         break;
     case GP_HOT_MOE: {
         unsigned t = (unsigned)hlit(r, 15, &bad);
@@ -1658,13 +2201,14 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
              * Maxwell; kernels/quant/q8r_f32.cu) */
             break;
         }
-        if (hlit(r, 8, &bad) > MT_MAX && !gg_caps.dp4a && !bad &&
-            kq_gemm_f_launch((int)hlit(r, 5, &bad), (const float *)(intptr_t)hi(r, g->henv, 3),
+        if (hlit(r, 8, &bad) > MT_MAX && (!gg_caps.dp4a || (hlit(r, 5, &bad) == KQ_BF12 && !gg_caps.tc)) &&
+            !bad && kq_gemm_f_launch((int)hlit(r, 5, &bad), (const float *)(intptr_t)hi(r, g->henv, 3),
                              (const uint8_t *)(intptr_t)hi(r, g->henv, 4),
                              kq_row_bytes((int)hlit(r, 5, &bad), (int)hlit(r, 7, &bad)), (int)hlit(r, 6, &bad),
                              (int)hlit(r, 7, &bad), (int)hlit(r, 8, &bad), (float *)(intptr_t)hi(r, g->henv, 9), s) == 0) {
             /* a large group in float32 without dp4a (Maxwell: Nemotron's KQ_NV4, KQ_IQ2R, KQ_Q8_R rows;
-             * kernels/quant/gemm_f32.cu); other types k_kq_gemm below */
+             * kernels/quant/gemm_f32.cu), and KQ_BF12 rows without the tensor cores (Pascal: the Gemma 4
+             * 12B's BF12 file); other types k_kq_gemm below */
             break;
         }
         if (hlit(r, 5, &bad) == KQ_IQ2R && hlit(r, 8, &bad) <= MT_MAX && hlit(r, 7, &bad) % 256 == 0) {
@@ -1768,22 +2312,42 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
                    hlit(r, 7, &bad) % 32 == 0 &&
                    (bf12_fused_on() || (g->w16 != NULL && (size_t)hlit(r, 7, &bad) <= g->w16_n)) &&
                    (size_t)hlit(r, 8, &bad) * hlit(r, 7, &bad) * (bf16_tc_on() != 8 ? 2 : 1) <= g->xh_n) {
-            /* BF12 rows on the tensor cores: chunks of bfloat16 rows (gg_gemm_bf12) */
+            /* BF12 rows on the tensor cores: chunks of bfloat16 rows (gg_gemm_bf12); few tokens of a
+             * program that asks: the split products (gg_gemm_bf12_sk) */
             int64_t t = hlit(r, 8, &bad), cols = hlit(r, 7, &bad), rows = hlit(r, 6, &bad);
-            gg_gemm_bf12((const float *)(intptr_t)hi(r, g->henv, 3), (size_t)cols, NULL,
-                         (const uint8_t *)(intptr_t)hi(r, g->henv, 4),
-                         (float *)(intptr_t)hi(r, g->henv, 9), (size_t)rows, NULL, (int)t, (int)rows,
-                         (int)cols, (uint16_t *)g->xh, g->w16, g->w16_n, s, g->x1);
+            const int S = g->sk && bf16_tc_on() == 1 && bf12_sk_ok((int)t, (int)cols)
+                              ? bf16_sk_splits((int)t, (int)rows, (int)cols) : 0;
+            if (S == 1 || (S > 1 && g->skp != NULL && (size_t)S * t * rows <= g->skp_n)) {
+                gg_gemm_bf12_sk((const float *)(intptr_t)hi(r, g->henv, 3), (size_t)cols,
+                                (const uint8_t *)(intptr_t)hi(r, g->henv, 4),
+                                (float *)(intptr_t)hi(r, g->henv, 9), (size_t)rows, (int)t, (int)rows, (int)cols,
+                                (uint16_t *)g->xh, g->skp, s, g->x1);
+            } else {
+                gg_gemm_bf12((const float *)(intptr_t)hi(r, g->henv, 3), (size_t)cols, NULL,
+                             (const uint8_t *)(intptr_t)hi(r, g->henv, 4),
+                             (float *)(intptr_t)hi(r, g->henv, 9), (size_t)rows, NULL, (int)t, (int)rows,
+                             (int)cols, (uint16_t *)g->xh, g->w16, g->w16_n, s, g->x1);
+            }
         } else if (hlit(r, 8, &bad) > MT_MAX && hlit(r, 5, &bad) == KQ_BF16 && bf16_tc_on() &&
                    hlit(r, 7, &bad) % 8 == 0 &&
                    (size_t)hlit(r, 8, &bad) * hlit(r, 7, &bad) * (bf16_tc_on() != 8 ? 2 : 1) <= g->xh_n) {
             /* bfloat16 rows on the tensor cores (k_gemm_bf16_tc), x to bfloat16 in
-             * the scratch xh */
+             * the scratch xh; few tokens of a program that asks: in parts of the columns */
             int64_t t = hlit(r, 8, &bad), cols = hlit(r, 7, &bad), rows = hlit(r, 6, &bad);
-            gg_gemm_bf16((const float *)(intptr_t)hi(r, g->henv, 3), (size_t)cols, NULL,
-                         (const uint16_t *)(intptr_t)hi(r, g->henv, 4),
-                         (float *)(intptr_t)hi(r, g->henv, 9), (size_t)rows, NULL, (int)t, (int)rows,
-                         (int)cols, (uint16_t *)g->xh, s);
+            const int S = g->sk && bf16_tc_on() == 1 ? bf16_sk_splits((int)t, (int)rows, (int)cols) : 1;
+            /* (one part: k_bf16_skinny or the tiles write out directly) */
+            const int skinny = g->sk && bf16_tc_on() == 1 && t <= BF_SK_TMAX && cols % 32 == 0;
+            if ((S > 1 && g->skp != NULL && (size_t)S * t * rows <= g->skp_n) || (S == 1 && skinny)) {
+                gg_gemm_bf16_sk((const float *)(intptr_t)hi(r, g->henv, 3), (size_t)cols, NULL,
+                                (const uint16_t *)(intptr_t)hi(r, g->henv, 4),
+                                (float *)(intptr_t)hi(r, g->henv, 9), (size_t)rows, NULL, (int)t, (int)rows,
+                                (int)cols, (uint16_t *)g->xh, g->skp, S, s, g->x1);
+            } else {
+                gg_gemm_bf16((const float *)(intptr_t)hi(r, g->henv, 3), (size_t)cols, NULL,
+                             (const uint16_t *)(intptr_t)hi(r, g->henv, 4),
+                             (float *)(intptr_t)hi(r, g->henv, 9), (size_t)rows, NULL, (int)t, (int)rows,
+                             (int)cols, (uint16_t *)g->xh, s);
+            }
         } else if (hlit(r, 8, &bad) > MT_MAX && kt_dp4a_on() && g->tcreq &&
                    kd_dense_format((int)hlit(r, 5, &bad)) >= 0 && hlit(r, 7, &bad) % KT_K == 0 &&
                    (kd_dense_format((int)hlit(r, 5, &bad)) != KT_NVX || hlit(r, 6, &bad) % 16 == 0) &&
@@ -1876,14 +2440,17 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
             int rows = (int)hlit(r, 6, &bad);
             bt_launch(dr, denv, 0, bt_cls(rows, (int)hlit(r, 7, &bad)), cdiv(rows, 16), g->btp, g->btc, s);
         } else if (hlit(r, 5, &bad) == KQ_BF12 && hlit(r, 8, &bad) <= 8 && bf16_nt_on() &&
-                   !(kq_split_on() && hlit(r, 7, &bad) >= 8192) && hlit(r, 7, &bad) % 32 == 0) {
+                   !(kq_split_on() && hlit(r, 7, &bad) >= 8192 && gg_caps.tc) && hlit(r, 7, &bad) % 32 == 0) {
             /* KQ_BF12 rows of a step or a small group (k_kq_linear_bf12); long
              * rows keep the split kernels (k_kq_linear_split, _split_bf16) */
             int64_t t = hlit(r, 8, &bad), rows = hlit(r, 6, &bad);
             unsigned gb = (unsigned)cdiv(rows, KQ_RPB);
-            if (t >= 2 && rows >= 16384) {
+            if (t >= 2 && (rows >= 16384 || (!gg_caps.tc && rows >= 1024))) {
                 /* many rows (a head): 4 rows a warp, x once for them (k_kq_linear_bf12_r; R = 2: 3.27
-                 * ms for 8 tokens, 4: 2.61) */
+                 * ms for 8 tokens, 4: 2.61); without the tensor cores every matrix of a verify group (the
+                 * 12B's BF12 file on the P6000: k_kq_linear_bf12<4> read x from L2 for each row, a group
+                 * of 4 154 ms; this form and no split below 88 ms, a step 56.5) */
+                /* (8 rows a warp: 132 ms for the 12B's group of 4 against 88, the registers spill) */
                 unsigned gr = (unsigned)cdiv(rows, KQ_RPB * 4);
 #define BF12_R(NN) k_kq_linear_bf12_r<NN, 4><<<gr, 32 * KQ_RPB, 0, s>>>(dr, denv)
                 if (t <= 2) {
@@ -1894,6 +2461,18 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
                     BF12_R(8);
                 }
 #undef BF12_R
+            } else if (int nb = bf12_batch(g, r, &gb)) {
+                /* the following records of this kernel too (independent: a visit's products), one launch */
+                if (t <= 1) {
+                    k_kq_linear_bf12_n<1><<<gb, 32 * KQ_RPB, 0, s>>>(dr, denv, nb);
+                } else if (t <= 2) {
+                    k_kq_linear_bf12_n<2><<<gb, 32 * KQ_RPB, 0, s>>>(dr, denv, nb);
+                } else if (t <= 4) {
+                    k_kq_linear_bf12_n<4><<<gb, 32 * KQ_RPB, 0, s>>>(dr, denv, nb);
+                } else {
+                    k_kq_linear_bf12_n<8><<<gb, 32 * KQ_RPB, 0, s>>>(dr, denv, nb);
+                }
+                gg_skip = r + nb - 1;
             } else if (t <= 1) {
                 k_kq_linear_bf12<1><<<gb, 32 * KQ_RPB, 0, s>>>(dr, denv);
             } else if (t <= 2) {
@@ -2139,6 +2718,98 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
             k_qmoe_sum<<<dim3((unsigned)cdiv(hidden, T), (unsigned)t), T, 0, s>>>(dr, denv);
             break;
         }
+        if ((gg_moe_rot & 16) && fg == KT_NVX && fd == KT_NVX && !has_shared && g->tc && kt_on() && g->kqx_lo &&
+            ink_qmoe_on() && hidden % KT_K == 0 && inner % KT_K == 0 && (size_t)(t * hidden) <= g->kqx_n &&
+            (size_t)(P * inner) <= g->kqx_n) {
+            /* Inkling's NVFP4 prompt rows: the tensor cores on x in its int16 form (k_ink_qmoe_x2; the float32
+             * products of RECLANK_GPU_MOE_F32 took 1.8 s of a 2000-token prompt's 3.2, int8 x lost KL 2e-3) */
+            static int attr = -1;
+            const size_t sm = KT_SMEM_X2(64, 2);
+            if (attr != gg_epoch) {
+                cudaFuncSetAttribute(k_ink_qmoe_x2<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+                cudaFuncSetAttribute(k_ink_qmoe_x2<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+                attr = gg_epoch;
+            }
+            float *xs = (float *)(g->kqx + g->kqx_n), *xsum = xs + g->kqx_n / 32;
+            dim3 ggu((unsigned)(2 * inner / KT_BN), tiles), gdn((unsigned)(hidden / KT_BN), tiles);
+            kt_quant_x2(g, (const float *)(intptr_t)hi(r, g->henv, 0), (size_t)(t * hidden));
+            k_ink_qmoe_x2<0><<<ggu, 256, sm, s>>>(dr, denv, g->kqx, kt_lo(g), xs, xsum);
+            k_qmoe_act<<<(unsigned)cdiv(P * inner, T), T, 0, s>>>(dr, denv, gg_moe_rot & ~4);
+            kt_quant_x2(g, (const float *)(intptr_t)hi(r, g->henv, 20), (size_t)(P * inner));
+            k_ink_qmoe_x2<1><<<gdn, 256, sm, s>>>(dr, denv, g->kqx, kt_lo(g), xs, xsum);
+            k_qmoe_sum<<<dim3((unsigned)cdiv(hidden, T), (unsigned)t), T, 0, s>>>(dr, denv);
+            break;
+        }
+        /* The tensor cores in windows of the sort (qmoe_win: the records whose act, act2 and de have
+         * the rows of a window, gpu35 _pair_rows): each window's gate and up, act, down, and its pairs
+         * added to the tokens' rows (k_qmoe_sum w0), as the MUL1 experts above. */
+        const int64_t Wn = qmoe_win(P, (int)hlit(r, 11, &bad), (int)hlit(r, 12, &bad), has_shared);
+        if (Wn < P && !(kt_on() && !moe_f32_on() && g->tc && fg >= 0 && fd >= 0 && hidden % KT_K == 0 &&
+                        inner % KT_K == 0 && (size_t)(t * hidden) <= g->kqx_n &&
+                        (size_t)(Wn * inner) <= g->kqx_n)) {
+            /* the float32 products (RECLANK_GPU_MOE_F32: Hy4-flash's, RECLANK_MOE_X16) in the windows */
+            if (qmoe_sort_par_on() && (E + 2) * 8 <= 48 * 1024) {
+                k_qmoe_place<<<(unsigned)E, 1024, 0, s>>>(dr, denv);
+            }
+            const int win = (int)Wn;
+            /* (Inkling's MXFP8 layers: the tensor cores in bfloat16, k_ink_qmoe_mx) */
+            const int mx = (gg_moe_rot & 16) && ink_qmoe_on() && g->tc && !has_shared &&
+                           hlit(r, 11, &bad) == KQ_MXF8 && hlit(r, 12, &bad) == KQ_MXF8 && hidden % 128 == 0 &&
+                           inner % 128 == 0;
+            for (int64_t w0 = 0; w0 < P; w0 += Wn) {
+                const int o = (int)w0;
+                if (mx) {
+                    k_ink_qmoe_mx<0><<<dim3((unsigned)(2 * inner / 128), tiles), 256, 0, s>>>(dr, denv, o, win);
+                } else {
+                    k_qmoe_gu<<<dim3((unsigned)(2 * inner / KG_B), tiles), 256, 0, s>>>(dr, denv, o, win);
+                }
+                k_qmoe_act<<<(unsigned)cdiv(Wn * inner, T), T, 0, s>>>(dr, denv, gg_moe_rot & ~4, o, win);
+                if (mx) {
+                    k_ink_qmoe_mx<1><<<dim3((unsigned)(hidden / 128), tiles), 256, 0, s>>>(dr, denv, o, win);
+                } else {
+                    k_qmoe_dn<<<dim3((unsigned)(hidden / KG_B), tiles), 256, 0, s>>>(dr, denv, o, win);
+                }
+                k_qmoe_sum<<<dim3((unsigned)cdiv(hidden, T), (unsigned)t), T, 0, s>>>(dr, denv, o, win);
+            }
+            break;
+        }
+        if (Wn < P) {
+            kt_attr();
+            float *xs = (float *)(g->kqx + g->kqx_n), *xsum = xs + g->kqx_n / 32;
+            size_t sm = KT_SMEM(64, 3);
+            dim3 ggu((unsigned)(2 * inner / KT_BN), tiles), gdn((unsigned)(hidden / KT_BN), tiles);
+            if (qmoe_sort_par_on() && (E + 2) * 8 <= 48 * 1024) {
+                k_qmoe_place<<<(unsigned)E, 1024, 0, s>>>(dr, denv);     /* (the order of each expert's pairs) */
+            }
+            const int win = (int)Wn;
+            for (int64_t w0 = 0; w0 < P; w0 += Wn) {
+                const int o = (int)w0;
+                /* (the int8 x of the tokens again: the window before put its act's there) */
+                kt_quant(g, (const float *)(intptr_t)hi(r, g->henv, 0), (size_t)(t * hidden));
+                switch (fg) {
+                case KT_Q8R: k_qmoe_gu_tc<KT_Q8R><<<ggu, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_Q80: k_qmoe_gu_tc<KT_Q80><<<ggu, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_Q51: k_qmoe_gu_tc<KT_Q51><<<ggu, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_Q40: k_qmoe_gu_tc<KT_Q40><<<ggu, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_NV4: k_qmoe_gu_tc<KT_NV4><<<ggu, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_Q6K: k_qmoe_gu_tc<KT_Q6K><<<ggu, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                default: k_qmoe_gu_tc<KT_Q4K><<<ggu, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                }
+                k_qmoe_act<<<(unsigned)cdiv(Wn * inner, T), T, 0, s>>>(dr, denv, gg_moe_rot & ~4, o, win);
+                kt_quant(g, (const float *)(intptr_t)hi(r, g->henv, 20), (size_t)(Wn * inner));
+                switch (fd) {
+                case KT_Q8R: k_qmoe_dn_tc<KT_Q8R><<<gdn, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_Q80: k_qmoe_dn_tc<KT_Q80><<<gdn, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_Q51: k_qmoe_dn_tc<KT_Q51><<<gdn, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_Q40: k_qmoe_dn_tc<KT_Q40><<<gdn, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_NV4: k_qmoe_dn_tc<KT_NV4><<<gdn, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                case KT_Q6K: k_qmoe_dn_tc<KT_Q6K><<<gdn, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                default: k_qmoe_dn_tc<KT_Q4K><<<gdn, 256, sm, s>>>(dr, denv, g->kqx, xs, xsum, 0, o, win); break;
+                }
+                k_qmoe_sum<<<dim3((unsigned)cdiv(hidden, T), (unsigned)t), T, 0, s>>>(dr, denv, o, win);
+            }
+            break;
+        }
         /* (no shared expert, LFM2: the routed experts alone on the tensor cores) */
         if (kt_on() && !moe_f32_on() && g->tc && fg >= 0 && fd >= 0 &&
             (kt_format((int)hlit(r, 16, &bad)) == KT_Q8R || sbf || !has_shared) &&
@@ -2250,6 +2921,12 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
                     KD_SWITCH(f, k_qmoe_dn_dp4a, 0, gdn, sh, xl);
                 }
             }
+        } else if ((gg_moe_rot & 16) && ink_qmoe_on() && g->tc && !has_shared && hlit(r, 11, &bad) == KQ_MXF8 &&
+                   hlit(r, 12, &bad) == KQ_MXF8 && hidden % 128 == 0 && inner % 128 == 0) {
+            /* Inkling's MXFP8 layers: the tensor cores in bfloat16 (k_ink_qmoe_mx) */
+            k_ink_qmoe_mx<0><<<dim3((unsigned)(2 * inner / 128), tiles), 256, 0, s>>>(dr, denv, 0, 0);
+            k_qmoe_act<<<(unsigned)cdiv((t * k + t) * inner, T), T, 0, s>>>(dr, denv, gg_moe_rot & ~4);
+            k_ink_qmoe_mx<1><<<dim3((unsigned)(hidden / 128), tiles), 256, 0, s>>>(dr, denv, 0, 0);
         } else {
             k_qmoe_gu<<<dim3((unsigned)(2 * inner / KG_B), tiles), 256, 0, s>>>(dr, denv);
             k_qmoe_act<<<(unsigned)cdiv((t * k + t) * inner, T), T, 0, s>>>(dr, denv, gg_moe_rot & ~4);
@@ -3266,6 +3943,225 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
         cudaFuncSetAttribute(k_glm_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GA_SMEM);
         k_glm_attn_tc<<<(unsigned)hlit(r, 9, &bad), 256, GA_SMEM, s>>>(dr, denv);
         break;
+    case GP_HY_HC_PRE: {
+        bad |= hlit(r, 10, &bad) > HY_MIX || hlit(r, 10, &bad) < hlit(r, 9, &bad);
+        const int64_t t = hlit(r, 7, &bad);
+        if (bad) {
+            break;
+        }
+        if (t <= HY_HCP_T) {
+            /* (a step or a small group: the sums of a token in HY_HCP_B blocks) */
+            k_hy_hc_part<<<dim3(HY_HCP_B, (unsigned)t), 256, 0, s>>>(dr, denv);
+            k_hy_hc_pre<<<(unsigned)t, 1024, 0, s>>>(dr, denv, HY_HCP_B);
+        } else {
+            k_hy_hc_pre<<<(unsigned)t, 1024, 0, s>>>(dr, denv, 0);
+        }
+        break;
+    }
+    case GP_INK_ATTN_RES:
+        /* query, blocks, nb, partial, out, nq, t, H, bstride, ostride, eps */
+        bad |= hlit(r, 2, &bad) + 1 > INK_AR_MAXS || hlit(r, 5, &bad) < 1;
+        if (bad) {
+            break;
+        }
+        if (hlit(r, 5, &bad) > INK_AR_MAXQ) {
+            /* (many queries: a pass's messages) */
+            k_ink_attn_res_q<<<dim3((unsigned)hlit(r, 5, &bad), (unsigned)hlit(r, 6, &bad)), 256, 0, s>>>(dr, denv);
+            break;
+        }
+        k_ink_attn_res<<<(unsigned)hlit(r, 6, &bad), INK_AR_T, 0, s>>>(dr, denv);
+        break;
+    case GP_INK_RMSCAT:
+        k_ink_rmscat<<<(unsigned)hlit(r, 3, &bad), INK_AR_T, 0, s>>>(dr, denv);
+        break;
+    case GP_INK_GATE_MIX:
+        k_ink_gate_mix<<<(unsigned)cdiv(hlit(r, 5, &bad), T), T, 0, s>>>(dr, denv);
+        break;
+    case GP_INK_QR:
+        /* q, r, qs, rs, pos, t, nh, hd, dr, qclip, rclip, logs, alpha, floor */
+        bad |= hlit(r, 7, &bad) % 32 != 0 || hlit(r, 7, &bad) > 128 || hlit(r, 8, &bad) > 32;
+        if (bad) {
+            break;
+        }
+        k_ink_qr<<<(unsigned)hlit(r, 5, &bad), 256, 0, s>>>(dr, denv);
+        break;
+    case GP_INK_CONV: {
+        /* x, dyn, w, state, out, pos, t, C, heads, hd, mode, norm, thr, eps, cache, nreal */
+        const int64_t C = hlit(r, 7, &bad), heads = hlit(r, 8, &bad);
+        bad |= C > INK_CONV_MAXC || (hlit(r, 11, &bad) != 0 && heads > 64) || (hlit(r, 10, &bad) == 1 &&
+               r->tag[1] == GP_T_NONE);
+        if (bad) {
+            break;
+        }
+        k_ink_conv<<<(unsigned)hlit(r, 6, &bad), 256, 0, s>>>(dr, denv);
+        /* (operand 17 = 1: a verify group, the state by its commit, GP_INK_CONV_STATE) */
+        if (hlit(r, 6, &bad) > 1 && !(r->tag[17] != GP_T_NONE && hlit(r, 17, &bad) != 0)) {
+            /* (one row: k_ink_conv makes the state) */
+            k_ink_conv_state<<<(unsigned)cdiv(C, 256), 256, 0, s>>>(dr, denv);
+        }
+        break;
+    }
+    case GP_INK_MIXNORM:
+        k_ink_mixnorm<<<(unsigned)hlit(r, 4, &bad), 256, 0, s>>>(dr, denv);
+        break;
+    case GP_INK_DPREP:
+        bad |= hlit(r, 6, &bad) > 512 || hlit(r, 6, &bad) % 32 != 0;
+        if (bad) {
+            break;
+        }
+        k_ink_dprep<<<(unsigned)(hlit(r, 4, &bad) * hlit(r, 5, &bad)), (unsigned)hlit(r, 6, &bad), 0, s>>>(dr, denv);
+        break;
+    case GP_INK_RNN:
+        k_ink_rnn<<<1, 256, 0, s>>>(dr, denv);
+        break;
+    case GP_INK_CONV_STATE:
+        k_ink_conv_state_n<<<(unsigned)cdiv(hlit(r, 2, &bad), 256), 256, 0, s>>>(dr, denv);
+        break;
+    case GP_INK_ATTN:
+        /* q, rs, K, V, proj, sink, pos, out, t, nh, nkv, hd, dr, ext, win, scale */
+        bad |= hlit(r, 11, &bad) != 128 || hlit(r, 12, &bad) > 32 || hlit(r, 13, &bad) > INK_AT_EXT ||
+               hlit(r, 9, &bad) % hlit(r, 10, &bad) != 0;
+        if (bad) {
+            break;
+        }
+    {
+        /* a small group: each (head, query)'s keys in INK_AT_NS ranges (the kernel cuts them by the run's pos:
+         * a graph keeps the launch of its capture), then the join */
+        const int64_t t = hlit(r, 8, &bad), nh = hlit(r, 9, &bad);
+        const int ns = t <= INK_AT_TMAX && nh <= 32 ? INK_AT_NS : 1;
+        static int ag = -1;
+        if (ag < 0) {
+            const char *v = getenv("RECLANK_GPU_INK_ATTN_G");
+            ag = !(v && v[0] == '0');
+        }
+        const int64_t nkv = hlit(r, 10, &bad);
+        /* (the GP_SIGMUL of the out after it, the gate: in the join) */
+        const gp_rec *nx = r + 1;
+        const int sg = nx < g->hcode + g->n_code && nx->op == GP_SIGMUL &&
+                       !(nx->flags & (GP_F_SIDE | GP_F_JOIN | GP_F_LAYER | GP_F_LAYER_END)) &&
+                       hi(nx, g->henv, 0) == hi(r, g->henv, 7) && hi(nx, g->henv, 2) == hi(r, g->henv, 7) &&
+                       hlit(nx, 3, &bad) == t * nh * hlit(r, 11, &bad);
+        static int atc = -1;
+        if (atc < 0) {
+            const char *v = getenv("RECLANK_GPU_INK_ATTN_TC");
+            atc = !(v && v[0] == '0') && gg_caps.tc;
+        }
+        if (atc && t > INK_AT_TMAX && hlit(r, 11, &bad) == 128 && hlit(r, 12, &bad) == 16 &&
+            !(r->tag[17] != GP_T_NONE && hlit(r, 17, &bad) != 0) && !(r->tag[18] != GP_T_NONE && hlit(r, 18, &bad) != 0)) {
+            /* a prompt's group on the tensor cores (k_ink_attn_tc) */
+            k_ink_attn_tc<<<dim3((unsigned)nh, (unsigned)cdiv(t, INK_TC_Q)), 128, 0, s>>>(dr, denv);
+            break;
+        }
+        if (ag && t <= INK_AT_TMAX && nh == 3 * nkv && nkv <= 64) {
+            /* (the 3 query heads of a key head in a block, its last range the join: k_ink_attn_g) */
+            k_ink_attn_g<3><<<dim3((unsigned)nkv, (unsigned)t, (unsigned)(ns > 1 ? INK_AT_NSG : 1)), 32 * INK_AT_W, 0,
+                              s>>>(dr, denv, sg ? dr + 1 : NULL);
+            if (sg) {
+                gg_skip = nx;
+            }
+            break;
+        } else {
+            k_ink_attn<<<dim3((unsigned)nh, (unsigned)t, (unsigned)ns), 32 * INK_AT_W, 0, s>>>(dr, denv);
+        }
+        if (ns > 1) {
+            k_ink_attn_join<<<dim3((unsigned)nh, (unsigned)t), 128, 0, s>>>(dr, denv, ns, sg ? dr + 1 : NULL);
+            if (sg) {
+                gg_skip = nx;
+            }
+        }
+        break;
+    }
+    case GP_HY_HC_POST:
+        k_hy_hc_post<<<dim3((unsigned)cdiv(hlit(r, 4, &bad), 256), (unsigned)hlit(r, 3, &bad)), 256, 0, s>>>(dr, denv);
+        break;
+    case GP_HY_KV:
+        bad |= hlit(r, 7, &bad) + hlit(r, 8, &bad) > 1024;
+        k_hy_kv<<<(unsigned)hlit(r, 5, &bad), (unsigned)(hlit(r, 7, &bad) + hlit(r, 8, &bad)), 0, s>>>(dr, denv);
+        break;
+    case GP_HY_ATTN: {
+        /* qa, q, cache, cs, sink, out, pos, t, H, win, scale, part, nope */
+        const int64_t t = hlit(r, 7, &bad), H = hlit(r, 8, &bad);
+        const int part = r->tag[11] != GP_T_NONE && r->v[11] != 0;
+        bad |= H % HY_HB != 0 || (64 % H != 0 && part == 0 && t > 8);
+        if (bad) {
+            break;
+        }
+        if (part) {
+            k_hy_attn<<<dim3((unsigned)(H / HY_HB), (unsigned)t, HY_NS), 256, 0, s>>>(dr, denv);
+            k_hy_attn_join<<<dim3((unsigned)H, (unsigned)t), 512, 0, s>>>(dr, denv);
+        } else if (gg_caps.tc && 64 % H == 0) {
+            /* (the indexer's keys, operand 13: one query a block) */
+            const int sel = r->tag[13] != GP_T_NONE && r->v[13] != 0;
+            cudaFuncSetAttribute(k_hy_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)HA_SMEM);
+            k_hy_attn_tc<<<(unsigned)(sel ? t : cdiv(t, 64 / H)), 256, HA_SMEM, s>>>(dr, denv);
+        } else {
+            k_hy_attn<<<dim3((unsigned)(H / HY_HB), (unsigned)t, 1), 256, 0, s>>>(dr, denv);
+        }
+        break;
+    }
+    case GP_Q8_GLINEAR: {
+        /* x, w (Q8_0), out, rows, cols, t, groups, xr, xg */
+        const int64_t rows = hlit(r, 3, &bad), cols = hlit(r, 4, &bad), t = hlit(r, 5, &bad);
+        const int64_t groups = hlit(r, 6, &bad) > 1 ? hlit(r, 6, &bad) : 1;
+        if (bad || cols % 32 != 0 || rows % groups != 0 || (t > 8 && (rows / groups) % Q8G_BM != 0)) {
+            bad = 1;
+            break;
+        }
+        /* k_q8g_gemv4: 4 values a lane (x, xr and xg 16-byte aligned); 16 lanes a row for short rows */
+        static int q8g4 = -1;
+        if (q8g4 < 0) {
+            const char *v = getenv("RECLANK_GPU_Q8G4");
+            q8g4 = !(v && v[0] == '0');
+        }
+        const bool v4 = t <= 8 && q8g4 && hi(r, g->henv, 0) % 16 == 0 && hi(r, g->henv, 7) % 4 == 0 &&
+                        hi(r, g->henv, 8) % 4 == 0;
+        if (v4) {
+            const bool sh = cols <= 256;
+            const unsigned g = (unsigned)cdiv(rows, sh ? 16 : 8);
+            if (t > 4) {
+                sh ? k_q8g_gemv4<8, 16><<<g, 256, 0, s>>>(dr, denv) : k_q8g_gemv4<8, 32><<<g, 256, 0, s>>>(dr, denv);
+            } else if (t > 1) {
+                sh ? k_q8g_gemv4<4, 16><<<g, 256, 0, s>>>(dr, denv) : k_q8g_gemv4<4, 32><<<g, 256, 0, s>>>(dr, denv);
+            } else {
+                sh ? k_q8g_gemv4<1, 16><<<g, 256, 0, s>>>(dr, denv) : k_q8g_gemv4<1, 32><<<g, 256, 0, s>>>(dr, denv);
+            }
+        } else if (t > 8) {
+            k_q8g_tile<<<dim3((unsigned)cdiv(rows, Q8G_BM), (unsigned)cdiv(t, Q8G_BN)), 256, 0, s>>>(dr, denv);
+        } else if (t > 4) {
+            k_q8g_gemv<8><<<(unsigned)cdiv(rows, 8), 256, 0, s>>>(dr, denv);
+        } else if (t > 1) {
+            k_q8g_gemv<4><<<(unsigned)cdiv(rows, 8), 256, 0, s>>>(dr, denv);
+        } else {
+            k_q8g_gemv<1><<<(unsigned)cdiv(rows, 8), 256, 0, s>>>(dr, denv);
+        }
+        break;
+    }
+    case GP_HY_ENGRAM_ROWS:
+        bad |= hlit(r, 4, &bad) > 128;
+        k_hy_engram_rows<<<(unsigned)cdiv(hlit(r, 3, &bad), 8), 256, 0, s>>>(dr, denv);
+        break;
+    case GP_HY_IDX_POOL:
+        /* vg, ivg, pooled, ape, pnorm, cs, pos, t, d, kp, rd, eps */
+        bad |= hlit(r, 8, &bad) > 512 || hlit(r, 9, &bad) > 8 || hlit(r, 9, &bad) < 1;
+        if (bad) {
+            break;
+        }
+        k_hy_idx_put<<<(unsigned)hlit(r, 7, &bad), 256, 0, s>>>(dr, denv);
+        k_hy_idx_pool<<<(unsigned)(hlit(r, 7, &bad) / hlit(r, 9, &bad) + 2), (unsigned)hlit(r, 8, &bad), 0, s>>>(
+            dr, denv);
+        break;
+    case GP_HY_IDX_SCORE:
+        /* iq, wts, pooled, cs, pos, t, IH, d, kp, scale, scores, stride, rd */
+        bad |= hlit(r, 6, &bad) * hlit(r, 7, &bad) > HS_QMAX || hlit(r, 6, &bad) > 32;
+        k_hy_idx_score<<<dim3((unsigned)cdiv(hlit(r, 11, &bad), HS_PB), (unsigned)hlit(r, 5, &bad)), 256, 0, s>>>(
+            dr, denv);
+        break;
+    case GP_HY_EXPAND:
+        k_hy_expand<<<(unsigned)hlit(r, 5, &bad), 256, 0, s>>>(dr, denv);
+        break;
+    case GP_HY_ENGRAM:
+        k_hy_engram<<<dim3((unsigned)hlit(r, 8, &bad), (unsigned)hlit(r, 6, &bad)), 1024, 0, s>>>(dr, denv);
+        break;
     case GP_GLM_EXPAND:
         bad |= hlit(r, 6, &bad) * hlit(r, 5, &bad) + hlit(r, 5, &bad) - 1 > hlit(r, 7, &bad);
         k_glm_expand<<<(unsigned)hlit(r, 8, &bad), 256, 0, s>>>(dr, denv);
@@ -3612,30 +4508,77 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
                 const int8_t *xl = kt_lo(g);
                 const float *hx = (const float *)(intptr_t)hi(r, g->henv, 0);
                 const float *ax = (const float *)(intptr_t)hi(r, g->henv, 8);
+                /* (Inkling's act: k_ink_nvx, its bits; no shared expert: no k_kqh_gu nor k_kqh_dn, whose
+                 * blocks of the shared pairs only returned) */
+                const int ink = (gg_moe_rot & 16) && ink_nvx_on();
+                const int has_sh = hi(r, g->henv, 17) != 0;
                 if (nx == 2) {
                     kt_quant_x2(g, hx, (size_t)t * hidden);
+                } else {
+                    kt_quant(g, hx, (size_t)t * hidden);
+                }
+                if (ink && nx == 2) {
+                    k_ink_nvx<6, true><<<dim3((unsigned)(inner / 16), tk, 2), 32 * 6,
+                                                (size_t)(hidden / 32) * 132, s>>>(
+                        dr, denv, 0, g->kqx, xl, xs);
+                } else if (ink) {
+                    k_ink_nvx<6, false><<<dim3((unsigned)(inner / 16), tk, 2), 32 * 6,
+                                                (size_t)(hidden / 32) * 132, s>>>(
+                        dr, denv, 0, g->kqx, xl, xs);
+                } else if (nx == 2) {
                     k_kqh_nvx_q<8, true><<<dim3((unsigned)(inner / 16), tk, 2), 32 * 8, 0, s>>>(
                         dr, denv, 0, g->kqx, xl, xs);
                 } else {
-                    kt_quant(g, hx, (size_t)t * hidden);
                     k_kqh_nvx_q<8, false><<<dim3((unsigned)(inner / 16), tk, 2), 32 * 8, 0, s>>>(
                         dr, denv, 0, g->kqx, xl, xs);
                 }
-                k_kqh_gu<<<dim3((unsigned)cdiv(inner, ROWS_PER_BLOCK), t, 2), W, 0, s>>>(dr, denv,
-                                                                                     (int)tk);
-                k_kqh_act<<<pairs, T, 0, s>>>(dr, denv, gg_moe_rot);
-                if (nx == 2) {
-                    kt_quant_x2(g, ax, (size_t)pairs * inner);
+                if (has_sh) {
+                    k_kqh_gu<<<dim3((unsigned)cdiv(inner, ROWS_PER_BLOCK), t, 2), W, 0, s>>>(dr, denv,
+                                                                                         (int)tk);
+                }
+                /* (Inkling: the act and its int16 form in one kernel, k_ink_actq; the down products with the sum
+                 * of the pairs, dn 2 of k_ink_nvx: their kernels' bits) */
+                /* RECLANK_GPU_INK_MOEF: bit 1 k_ink_actq, bit 2 the sum in the down kernel (default both) */
+                static int mf = -1;
+                if (mf < 0) {
+                    const char *v = getenv("RECLANK_GPU_INK_MOEF");
+                    mf = v ? atoi(v) : 3;
+                }
+                const int fuse = (mf & 1) && ink && nx == 2 && !has_sh && !(gg_moe_rot & 1);
+                const int dsum = (mf & 2) && ink && nx == 2 && !has_sh && hi(r, g->henv, 10) != 0 &&
+                                 t <= INK_NVX_TMAX && hidden / 16 <= 2 * KQH_NVX_NB;
+                if (fuse) {
+                    float *xs2 = (float *)(g->kqx + g->kqx_n);
+                    k_ink_actq<<<(unsigned)cdiv((int64_t)pairs * inner / 32 * 8, 256), 256, 0, s>>>(
+                        dr, denv, gg_moe_rot, g->kqx, kt_lo(g), xs2, xs2 + g->kqx_n / 32, (int)(pairs * inner));
+                } else {
+                    k_kqh_act<<<pairs, T, 0, s>>>(dr, denv, gg_moe_rot);
+                    if (nx == 2) {
+                        kt_quant_x2(g, ax, (size_t)pairs * inner);
+                    } else {
+                        kt_quant(g, ax, (size_t)pairs * inner);
+                    }
+                }
+                if (ink && nx == 2) {
+                    k_ink_nvx<3, true><<<dim3((unsigned)(hidden / 16), tk, 1), 32 * 3,
+                                                (size_t)(inner / 32) * 132, s>>>(
+                        dr, denv, dsum ? 2 : 1, g->kqx, xl, xs);
+                } else if (ink) {
+                    k_ink_nvx<3, false><<<dim3((unsigned)(hidden / 16), tk, 1), 32 * 3,
+                                                (size_t)(inner / 32) * 132, s>>>(
+                        dr, denv, 1, g->kqx, xl, xs);
+                } else if (nx == 2) {
                     k_kqh_nvx_q<4, true><<<dim3((unsigned)(hidden / 16), tk, 1), 32 * 4, 0, s>>>(
                         dr, denv, 1, g->kqx, xl, xs);
                 } else {
-                    kt_quant(g, ax, (size_t)pairs * inner);
                     k_kqh_nvx_q<4, false><<<dim3((unsigned)(hidden / 16), tk, 1), 32 * 4, 0, s>>>(
                         dr, denv, 1, g->kqx, xl, xs);
                 }
-                k_kqh_dn<<<dim3((unsigned)cdiv(hidden, ROWS_PER_BLOCK), t), W, 0, s>>>(dr, denv,
-                                                                                   (int)tk);
-                if (hi(r, g->henv, 10) != 0) {      /* (none: GP_MOE_COMBINE sums) */
+                if (has_sh) {
+                    k_kqh_dn<<<dim3((unsigned)cdiv(hidden, ROWS_PER_BLOCK), t), W, 0, s>>>(dr, denv,
+                                                                                       (int)tk);
+                }
+                if (hi(r, g->henv, 10) != 0 && !dsum) {      /* (none: GP_MOE_COMBINE sums) */
                     k_kqh_sum<<<dim3((unsigned)cdiv(hidden, T), t), T, 0, s>>>(dr, denv);
                 }
                 break;
@@ -3718,6 +4661,17 @@ static int gg_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr, const 
         const int kkg = r->tag[22] == GP_T_NONE && kqh_k_ok(gt, (int)hidden);
         const int kkd = r->tag[22] == GP_T_NONE && kqh_k_ok(dt, (int)inner);
         const int has_sh = hi(r, g->henv, 17) != 0;
+        if ((gg_moe_rot & 16) && ink_nvx_on() && gt == KQ_MXF8 && dt == KQ_MXF8 && !has_sh && r->tag[22] == GP_T_NONE &&
+            hidden % 32 == 0 && inner % 32 == 0 && !(gg_moe_rot & 1)) {
+            /* Inkling's MXFP8 experts (k_ink_mxf8: 4 rows a warp, x in bfloat16 once): no shared expert */
+            k_ink_mxf8<4><<<dim3((unsigned)cdiv(inner, 16), tk, 2), 128, (size_t)hidden * 4, s>>>(dr, denv, 0);
+            k_kqh_act<<<pairs, T, 0, s>>>(dr, denv, gg_moe_rot & ~4);
+            k_ink_mxf8<4><<<dim3((unsigned)cdiv(hidden, 16), tk, 1), 128, (size_t)inner * 4, s>>>(dr, denv, 1);
+            if (hi(r, g->henv, 10) != 0) {
+                k_kqh_sum<<<dim3((unsigned)cdiv(hidden, T), t), T, 0, s>>>(dr, denv);
+            }
+            break;
+        }
         if (kkg) {
             kqh_k_launch(dr, denv, gt, (int)hidden, 0, tk, inner, s);
             if (has_sh) {

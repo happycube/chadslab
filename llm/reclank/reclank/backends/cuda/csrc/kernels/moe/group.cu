@@ -1,28 +1,4 @@
-/* ---------- the experts of a large group on the GPU ----------
- * The operands of GP_MOE_GPU:
- *
- *     h, val, idx, t, top_k, 0, 0, gu_rows, cols, dn_rows, inner, cnt, off,
- *     fill, pair_tok, pair_of, tiles, act, act2, de, out, gu_tab, dn_tab
- *
- * The tables gu_tab and dn_tab give the device address of the int4 blocks
- * of each expert. A hot expert is on the GPU. A cold expert is in the
- * buffer that GP_FETCH fills. The steps:
- *
- * 1. k_moe_sort: count the pairs (token, slot) of each expert. Put the pairs
- *    in the order of the experts. The array pair_tok gets the token of each
- *    pair. The array pair_of gets the pair of each (token, slot).
- * 2. k_moe_tiles: make the list of the tiles: GM pairs of one expert each.
- * 3. k_moe_gemm (gate and up), k_moe_gelu, k_moe_gemm (down): the products
- *    of the tiles. A tile reads the weights of its expert one time for its
- *    GM pairs.
- * 4. k_moe_sum: out[j] = the sum over the slots of val[j][s] times the
- *    output of the pair of (j, s).
- *
- * The arrays cnt, off, and fill have one int for each expert, and off has
- * one more. The array tiles holds the tile count, then (expert, first pair)
- * for each tile. */
-#define MOE_EXPERTS_MAX 256
-
+#include "rc_all.cuh"
 __global__ void k_moe_sort(const gp_rec *r, const int64_t *e)
 {
     PDL_START();
@@ -186,7 +162,7 @@ __global__ void k_moe_gemm(const gp_rec *r, const int64_t *e, const float *a, in
  * with the same FMA: the same bits. */
 /* TP the pairs of a tile: 64 (GM), or 32 for the last tile of an expert with at most 32 (a 1024-token prompt
  * of the 26B: the tiles of 64 were 64% full, of 64 and 32 ...); SPLIT: the 64 form leaves those to the 32 */
-template <int TP = GM, bool SPLIT = false>
+template <int TP, bool SPLIT>
 __global__ void __launch_bounds__(256, 2) k_moe_gemm8(const gp_rec *r, const int64_t *e, const float *a,
                                                       int gather, const int64_t *wtab, int rows, int cols,
                                                       float *out)
@@ -393,14 +369,6 @@ __global__ void k_moe_sum(const gp_rec *r, const int64_t *e)
     DP(float, 20)[i] = acc;
 }
 
-/* ---- a window of the pairs (operand 23: win pairs a window; models/gemma4/gpu.py MOE_WIN) ----
- * act, act2 and de hold the rows of one window of the sorted pairs (win + GM of them: an expert's last
- * tile in a window may run past its end into the slack, and the next window computes those pairs again).
- * The products of a window write and read them by the pair's sorted place less w0, and k_moe_sum_w adds
- * the window's outputs to the tokens' rows. k_moe_order puts each expert's pairs in the order of their
- * tokens, so the windows, and the order of the sums, are the same from run to run. */
-#define MOE_ORDER_MAX 4096
-
 /* After k_moe_sort: the pairs of expert blockIdx.x in the order of their tokens (a block for each expert;
  * at most MOE_ORDER_MAX tokens: models/gemma4/gpu.py moe_win). Each pair's place is the count of the
  * expert's pairs of an earlier token (an expert is in a token's slots once). */
@@ -499,3 +467,7 @@ __global__ void k_moe_sum_w(const gp_rec *r, const int64_t *e, int w0, int w1, i
     }
     *out = acc;
 }
+
+/* The forms of this unit's template kernels that other units launch (build.py --instances). */
+template __global__ void k_moe_gemm8<32, false>(gp_rec const*, long const*, float const*, int, long const*, int, int, float*);
+template __global__ void k_moe_gemm8<64, true>(gp_rec const*, long const*, float const*, int, long const*, int, int, float*);

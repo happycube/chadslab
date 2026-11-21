@@ -48,8 +48,9 @@ from reclank.formats.gguf import BF12, BF16, F32, GGUF, Q4_0, Q4X, Q8_0, RQ8_0, 
 LAYOUT = "tensors-v1"
 MODEL = "qwen4exp"
 # the GGUF files the weightkeeper takes as they are (layout_gguf): Qwen3.8 and
-# Qwen3.5/3.6 MoE (qwen35moe, as llama.cpp writes them; QwenGGUF of qwen35.py)
-GGUF_MODELS = (MODEL, "qwen35moe", "gemma4")
+# Qwen3.5/3.6 MoE (qwen35moe, as llama.cpp writes them; QwenGGUF of qwen35.py), Gemma 4, Hy4-flash
+# (hy_v4_flash: a split file, its Engram table as the n-gram rows; models/hy4/program.py)
+GGUF_MODELS = (MODEL, "qwen35moe", "gemma4", "hy_v4_flash")
 ALIGN = 64
 TYPES = {"bf12": BF12, "bf16": BF16, "q8": Q8_0, "rq8": RQ8_0}
 CHUNK = 64 << 20              # the bytes of an item of the bulk read (the n-gram rows)
@@ -539,7 +540,7 @@ class KeptGGUF(GGUF):
         """The GGUF file itself (a map of it): the tensors that the weightkeeper
         does not hold (layout_gguf without --dense: the dense and small ones)."""
         if self._file_g is None:
-            self._file_g = GGUF(self.index["file"], stage=False)
+            self._file_g = _open_model(self.index["file"])
         return self._file_g
 
     def raw(self, gname):
@@ -691,7 +692,7 @@ def detect_gguf(path):
     or of qwen35moe (Qwen3.5/3.6 MoE as llama.cpp writes them)."""
     if not (path.endswith(".gguf") and os.path.isfile(path)):
         return False
-    g = GGUF(path, stage=False)
+    g = GGUF(path, stage=False)         # (the first file of a split one: the metadata)
     try:
         return g.meta.get("general.architecture") in GGUF_MODELS
     finally:
@@ -702,12 +703,38 @@ def gguf_ident(path):
     """The size and the sha256 of the header (the metadata and the tensor
     infos) of a GGUF file: the check of a round (Weights.check)."""
     import hashlib
-    g = GGUF(path, stage=False)
-    base = g._base
-    g.close()
-    with open(path, "rb") as f:
-        h = hashlib.sha256(f.read(base)).hexdigest()
-    return {os.path.basename(path): [os.path.getsize(path), h]}
+    out = {}
+    for f in split_files(path):
+        g = GGUF(f, stage=False)
+        base = g._base
+        g.close()
+        with open(f, "rb") as fh:
+            h = hashlib.sha256(fh.read(base)).hexdigest()
+        out[os.path.basename(f)] = [os.path.getsize(f), h]
+    return out
+
+
+def split_files(path):
+    """The files of a GGUF model: [path], or every file of a split one (name-0000k-of-0000N.gguf, path
+    the first)."""
+    import re
+    m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
+    if m is None:
+        return [path]
+    return ["%s-%05d-of-%05d.gguf" % (m.group(1), i, int(m.group(3))) for i in range(1, int(m.group(3)) + 1)]
+
+
+def _open_model(path):
+    """The GGUF model at path: a GGUF, or a GGUFSplit for the first file of a split one."""
+    from reclank.formats.gguf import GGUFSplit
+    return GGUFSplit(path) if len(split_files(path)) > 1 else GGUF(path, stage=False)
+
+
+def copies_mode(o, expert_bytes, nodes):
+    """"both" (the experts whole on every node) or "split" (each expert on one): o.copies, or for
+    "auto" both when they take at most COPY_SHARE of the smallest node."""
+    from reclank.models.qwen import keep_exl3
+    return keep_exl3.copies_mode(o, expert_bytes, nodes)
 
 
 def _plain(v):
@@ -744,10 +771,19 @@ def layout_gguf(path, nodes, share, o):
     file), and the runtime reads them there (KeptGGUF.raw); the loader makes
     the KQ_Q4X copies of the dense Q4_0 matrices that the CPU reads
     (ops.q4x_pack_model). The 26B: 12.8 GB held, not 15.0."""
-    g = GGUF(path, stage=False)
+    g = _open_model(path)
+    # (a split file: the file of each tensor, files[k] = [path, base])
+    gparts = getattr(g, "parts", None) or [g]
+    files = [[os.path.abspath(p.path), int(p._base)] for p in gparts]
+    fileof = {}
+    for k, p in enumerate(gparts):
+        for gname in p._order:
+            fileof[gname] = k
     parts = len(nodes)
     dpart = nodes.index(o.dense_node) if o.dense_node in nodes else 0
     counts = np.load(o.counts) if getattr(o, "counts", None) else None
+    ebytes = sum(tensor_bytes(d, t) for n, (d, t, _o) in g.tensors.items() if "_exps." in n and len(d) == 3)
+    copies = copies_mode(o, ebytes, nodes)
     tens, used, order, homes, offs = {}, [0] * parts, [], {}, {}
     q4x = getattr(o, "q4x", "auto") != "off" and g.meta.get("general.architecture") == "gemma4"
     dense = bool(getattr(o, "dense", False))
@@ -770,9 +806,12 @@ def layout_gguf(path, nodes, share, o):
             cols, rows, ne = dims
             rb = row_bytes(t, cols)
             i = int(gname.split(".")[1])
-            ids = homes.setdefault(i, _homes(i, ne, parts, counts))
             nb = rows * rb
-            ps = [[p, at(p, len(ids[p]) * nb), [int(e) for e in ids[p]]] for p in range(parts)]
+            if copies == "both":
+                ps = [[p, at(p, ne * nb), list(range(ne))] for p in range(parts)]
+            else:
+                ids = homes.setdefault(i, _homes(i, ne, parts, counts))
+                ps = [[p, at(p, len(ids[p]) * nb), [int(e) for e in ids[p]]] for p in range(parts)]
             tens[gname] = dict(dims=list(dims), type=int(as_q4x(gname, t, cols, rows)), place="experts", E=ne,
                                rows=rows, rb=rb, nb=nb, parts=ps, kind="experts", src=int(t))
         elif gname == "per_layer_token_embd.weight":
@@ -809,7 +848,8 @@ def layout_gguf(path, nodes, share, o):
     meta = [[k, _plain(v)] for k, v in g.meta.items() if k != "general.alignment"]
     model = g.meta.get("general.architecture", MODEL)
     a = model + "."
-    out = dict(layout=LAYOUT, model=model, source="gguf", file=os.path.abspath(path), base=int(g._base),
+    out = dict(layout=LAYOUT, model=model, source="gguf", file=os.path.abspath(path), base=files[0][1],
+               files=files, fileof=fileof, copies=copies,
                offs=offs, nodes=list(nodes), share=list(share), gu=[], dn=[],
                L=int(g.meta.get(a + "block_count", 0)), E=int(g.meta.get(a + "expert_count", 0)),
                hidden=int(g.meta.get(a + "embedding_length", 0)),
@@ -823,15 +863,19 @@ def layout_gguf(path, nodes, share, o):
 def fill_gguf(sh, index, segs, threads, log):
     """The tensors of the GGUF file into the segments: bytes as they are, read
     in the order of the file (O_DIRECT; the NVMe streams), copied by threads."""
-    path, base = index["file"], index["base"]
     tens, offs = index["tensors"], index["offs"]
+    files = index.get("files") or [[index["file"], index["base"]]]
+    fileof = index.get("fileof") or {}
     merged = {}
+    path = files[0][0]
 
     def add(a, b, p, dst):
+        # (each span to every place of it: the experts whole on each node, --copies both)
         for x in range(a, b, CHUNK):
-            merged[(path, x, min(b, x + CHUNK))] = (p, dst + (x - a))
+            merged.setdefault((path, x, min(b, x + CHUNK)), []).append((p, dst + (x - a)))
     for gname in index["order"]:
         d = tens[gname]
+        path, base = files[fileof.get(gname, 0)]
         src = base + offs[gname]
         if d["place"] == "file":
             continue
@@ -846,9 +890,9 @@ def fill_gguf(sh, index, segs, threads, log):
                 add(src + r0 * d["rb"], src + (r0 + nr) * d["rb"], p, off)
 
     def handle(v, h):
-        p, dst = h
-        segs[p].array(dst, v.nbytes)[:] = v
-    _stream(merged, threads, handle, log, "the tensors of %s" % os.path.basename(path))
+        for p, dst in h:
+            segs[p].array(dst, v.nbytes)[:] = v
+    _stream(merged, threads, handle, log, "the tensors of %s" % os.path.basename(files[0][0]))
     _fill_q4x(index, segs, log)
 
 

@@ -19,7 +19,7 @@ def parser():
     g = ap.add_argument_group("the model")
     g.add_argument("--model", "-m", "--gguf", dest="model", required=True,
                    help="the GGUF file of the model, or a checkpoint directory (DeepSeek V4.1)")
-    g.add_argument("--family", choices=("auto", "gemma4", "qwen", "deepseek41", "nemotron", "dgemma"), default="auto")
+    g.add_argument("--family", choices=("auto", "gemma4", "qwen", "deepseek41", "nemotron", "dgemma", "sigma", "hy4", "inkling2"), default="auto")
     g.add_argument("--tokenizer", "--tok", dest="tokenizer", default=None,
                    help="tokenizer.json (Gemma: the GGUF data by default; Qwen: next to the model)")
     g.add_argument("--template", default=None,
@@ -28,6 +28,9 @@ def parser():
     g.add_argument("--kv-attn", default=None,
                    choices=["int16", "int8", "k16v8", "rq8", "k16vr8", "float"],
                    help="Gemma: the form of the key and value cache (default int16)")
+    g.add_argument("--sigma-block", type=int, default=None,
+                   help="Nemotron-Labs-Sigma: the tokens of a diffusion block (default config.json's "
+                        "block_size, 32; the checkpoint's generate takes any)")
     g.add_argument("--experts", default=None,
                    help="Qwen3.8: a file of the routed experts in another form "
                         "(scripts/convert_q8_gguf.py --experts-only); default: the one "
@@ -51,6 +54,10 @@ def parser():
     g.add_argument("--ctx", "--max-context", dest="ctx", type=int, default=None,
                    help="the tokens of the context (Qwen: the cache, default 98304; Gemma: the "
                         "most tokens of a request, default no limit)")
+    g.add_argument("--ctx-fit", dest="ctx_fit", action="store_true",
+                   help="Nemotron on the GPU: the largest context up to --ctx (a multiple of 4096) that leaves "
+                        "every routed expert on the card (Bolt on a 24 GB card: ~110K of 262144); --ctx as "
+                        "given when they do not fit at 4096")
     g.add_argument("--lanes", type=int, default=1,
                    help="Qwen3.8-Flash-Next or DeepSeek V4.1 on the GPU: 2 serves two requests at once, "
                         "each with a cache of --ctx tokens (docs/LANES_PLAN.md, OVERLAP_PLAN.md); default 1")
@@ -96,7 +103,8 @@ def parser():
     g.add_argument("--mtp", type=int, default=None,
                    help="the drafts of each MTP step (Gemma: 2 with --drafter, 3 with the drafter on "
                         "the GPU and RECLANK_MTP_STOP 0.9, 2 when less than 1.5 GB of the GPU is left after "
-                        "the weights, 0 on a card of less than 8 GB; Qwen3.8: 3; 0: off, no drafter)")
+                        "the weights, 0 on a card of less than 8 GB; Qwen3.8: 3; Hy4-flash: off, 1 its MTP block's "
+                        "draft; 0: off, no drafter)")
     g.add_argument("--mtp-dtype", choices=("int4", "int8", "f32"), default=None)
     g.add_argument("--mtp-accept", choices=("exact", "in_set"), default="exact")
     g.add_argument("--mtp-floor", type=float, default=None)

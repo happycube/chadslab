@@ -166,6 +166,18 @@ MODELS = [
           keeper=True,
           notes=["start the weightkeeper first: python scripts/weightkeeper.py {d}",
                  "keep the checkpoint on an NVMe disk: the engram rows are read from it each token"]),
+    Model("hy4-flash", "Hy4-flash (Q4_K_M GGUF)", "chat",
+          "AngelSlim/Hy4-flash-GGUF", "Hy4-flash-GGUF", 168.35, "Tencent Hy License 1.0 (Apache-2.0 with MaaS terms)",
+          files=["Hy4-flash-Q4_K_M-00001-of-00002.gguf", "Hy4-flash-Q4_K_M-00002-of-00002.gguf", "README.md",
+                 "LICENSE"],
+          gpu=Need(170, 22, "measured on a 24 GB card: 23.4 GB (dense 7.3 GB, the cache, the hot experts in the "
+                   "rest), the server 98 GB resident; the 59 GB Engram table and the cold experts read from the "
+                   "file's pages: keep the file in RAM (docs/HY4_PLAN.md)", est=True),
+          args="--model {d}/Hy4-flash-Q4_K_M-00001-of-00002.gguf --ctx 32768", gpu_args="--backend cuda",
+          model_id="hy4-flash",
+          notes=["thinking: reasoning_effort no_think, high (the default) or max; tools (its XML form)",
+                 "the GPU only; no MTP drafts and no images yet",
+                 "keep the file on an NVMe disk: the Engram rows are read in place each token"]),
     Model("glm53-flash", "GLM-5.3-Flash (EXL3 4.05 bpw)", "chat",
           "turboderp/GLM-5.3-Flash-exl3", "GLM-5.3-Flash-exl3-4.05bpw", 165.15, "MIT", revision="4.05bpw",
           status="not-yet",
@@ -194,6 +206,35 @@ MODELS = [
           args="--model {d}/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf", gpu_args="--backend cuda", cpu_args="--backend cpu",
           notes=["NVIDIA's Q4_K_M of the BF16 folder through the Gemma E4B path: against transformers' float32 of "
                  "the BF16 weights a continuation's KL 0.002-0.09, top-1 0.88-1.0 (the BF16 folder 0.00000)"]),
+    Model("nemotron-sigma-8b", "Nemotron-Labs-Sigma-8B (continuous diffusion, base)", "chat",
+          "nvidia/Nemotron-Labs-Sigma-8B", "Nemotron-Labs-Sigma-8B", 17.01,
+          "nvidia-nemotron-open-model-license",
+          files=["*.json", "*.safetensors", "*.md", "*.py"],
+          gpu=Need(16, 18, "measured: 17.3 GB of the card (the bfloat16 weights, a cache of 4096 positions, the "
+                   "programs), 15.4 GB of host memory (the folder's pages read in place)"),
+          cpu=Need(34, 0, "measured with the instruct: 32.8 GB (the bfloat16 rows packed for the CPU, 16 GB, and "
+                   "the folder's pages); about 0.4 s a denoise pass on a 2-socket Xeon (DDIM-32: 1.4 tok/s)"),
+          args="--model {d}", gpu_args="--backend cuda", cpu_args="--backend cpu",
+          notes=["a base model (not an assistant): best with few-shot or completion prompts; for chat take "
+                 "nemotron-sigma-8b-instruct",
+                 "the diffusion sampler stands in for temperature, top_k and top_p: a request may set "
+                 "diffusion_steps (32; 16, 8, 4 are faster), guidance_scale, score_temp, seed",
+                 "a context of 4096 tokens (the trained length)"]),
+    Model("nemotron-sigma-8b-instruct", "Nemotron-Labs-Sigma-8B Instruct (continuous diffusion)", "chat",
+          "nvidia/Nemotron-Labs-Sigma-8B-instruct", "Nemotron-Labs-Sigma-8B-instruct", 17.01,
+          "nvidia-nemotron-open-model-license",
+          files=["*.json", "*.safetensors", "*.md", "*.py", "*.jinja"],
+          gpu=Need(16, 19, "measured: 18.8 GB of the card (the base's, with a cache of 8192 positions)"),
+          cpu=Need(34, 0, "measured: 32.8 GB (the bfloat16 rows packed for the CPU, 16 GB, and the folder's "
+                   "pages); about 0.4 s a denoise pass on a 2-socket Xeon (DDIM-32: 1.4 tok/s, DDIM-8: 5 tok/s)"),
+          args="--model {d}", gpu_args="--backend cuda", cpu_args="--backend cpu",
+          notes=["ChatML; thinking off by default (the card's example). With thinking on the checkpoint writes "
+                 "its answer in the open thought without </think>: the server gives it as content",
+                 "the diffusion sampler stands in for temperature, top_k and top_p: a request may set "
+                 "diffusion_steps (32; 16, 8, 4 are faster), guidance_scale, score_temp, seed",
+                 "a context of 8192 tokens (the trained length); no tools",
+                 "--sigma-block N: blocks of N tokens (32 trained; from 64 long answers fall into one word "
+                 "repeated, in transformers too)"]),
 
     # ---- embeddings (python -m server.embed, port 8082)
     Model("embeddinggemma2", "EmbeddingGemma 2 (text, image, audio)", "embed",

@@ -238,7 +238,3 @@ static int gg_fetch_init(void)
     return 0;
 }
 
-static int64_t hi(const gp_rec *r, const int64_t *e, int k)
-{
-    return r->tag[k] == GP_T_SLOT ? e[r->v[k]] : r->v[k];
-}

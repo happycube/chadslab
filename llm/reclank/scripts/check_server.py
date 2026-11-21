@@ -88,8 +88,11 @@ class FakeBackend(Backend):
         super().__init__(FakeEngine(table), None, model_id="fake-model")
         self.script = list(tokens)
 
-    def generate(self, prompt_ids, max_tokens, sampler, eos_ids):
+    # stop: the stream's close, as Backend.generate takes it (takes_stop; server/http.py _gen)
+    def generate(self, prompt_ids, max_tokens, sampler, eos_ids, stop=None):
         for token in self.script[:max_tokens]:
+            if stop is not None and stop.is_set():
+                return
             yield token
 
 
@@ -275,7 +278,7 @@ def check_keepalive():
     import server.http as srv
 
     class SlowBackend(FakeBackend):
-        def generate(self, prompt_ids, max_tokens, sampler, eos_ids):
+        def generate(self, prompt_ids, max_tokens, sampler, eos_ids, stop=None):
             time.sleep(1.0)
             for token in [10, 11]:
                 yield token
@@ -451,7 +454,7 @@ def check_limits():
         httpd.server_close()
 
     class SlowBackend(FakeBackend):
-        def generate(self, prompt_ids, max_tokens, sampler, eos_ids):
+        def generate(self, prompt_ids, max_tokens, sampler, eos_ids, stop=None):
             time.sleep(0.6)
             for token in [10, 11]:
                 yield token

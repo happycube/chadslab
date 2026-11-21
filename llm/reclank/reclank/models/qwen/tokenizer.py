@@ -173,17 +173,46 @@ _ASCII_SPLITS = {
 
 def split_pattern(data):
     """The pattern of the Split step of the pre-tokenizer of a tokenizer.json
-    (dict), or None."""
+    (dict), or None; a tuple of the patterns when there are several Split steps
+    (Hy4: each splits the pieces of the one before, Isolated)."""
     pre = data.get("pre_tokenizer") or {}
-    for p in [pre] + list(pre.get("pretokenizers") or ()):
-        if p.get("type") == "Split" and "Regex" in (p.get("pattern") or {}):
-            return p["pattern"]["Regex"]
-    return None
+    pats = [p["pattern"]["Regex"] for p in [pre] + list(pre.get("pretokenizers") or ())
+            if p.get("type") == "Split" and "Regex" in (p.get("pattern") or {})]
+    if not pats:
+        return None
+    return pats[0] if len(pats) == 1 else tuple(pats)
+
+
+def _isolated(rx):
+    """An Isolated Split of rx: the matches and the text between them, in order."""
+    def split(text):
+        out, i = [], 0
+        for m in rx.finditer(text):
+            if m.start() > i:
+                out.append(text[i:m.start()])
+            if m.end() > m.start():
+                out.append(m.group())
+            i = m.end()
+        if i < len(text):
+            out.append(text[i:])
+        return out
+    return split
 
 
 def splitter(pattern):
     """The split function of a pattern: fast_split for the pattern of Qwen;
-    else re for ASCII text (a known pattern) and the regex module."""
+    else re for ASCII text (a known pattern) and the regex module. A tuple of
+    patterns: Isolated splits in turn, each over the pieces of the last."""
+    if isinstance(pattern, tuple):
+        import regex
+        steps = [_isolated(regex.compile(p)) for p in pattern]
+
+        def chain(text):
+            pieces = [text]
+            for st in steps:
+                pieces = [q for p in pieces for q in st(p)]
+            return pieces
+        return chain
     if pattern is None or pattern == PATTERN:
         return fast_split
     import regex

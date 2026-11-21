@@ -36,10 +36,10 @@ static int gg_context_up(void)
     CK(cudaSetDevice(gg_device));
     gg_caps_init(gg_device);
     if (gg_reuse_v) {
-        CK(cudaMemcpyToSymbol(g_reuse, &gg_reuse_v, sizeof(int)));
+        CK(RC_TO_SYMBOL(g_reuse, &gg_reuse_v, sizeof(int)));
     }
     if (gg_kv_e4m3_v) {
-        CK(cudaMemcpyToSymbol(gg_kv_e4m3_d, &gg_kv_e4m3_v, sizeof(int)));
+        CK(RC_TO_SYMBOL(gg_kv_e4m3_d, &gg_kv_e4m3_v, sizeof(int)));
     }
     if (gg_reg_again() != 0) {
         return -1;
@@ -379,7 +379,7 @@ int rc_gpu_sync(void)
  * program that holds it (a group of a prompt of each size held its own: tens
  * of MB each). Each program keeps its own sizes (xh_n, kqx_n: the places in
  * it), so a larger scratch is the same to it. */
-enum { GG_SH_XH, GG_SH_W16, GG_SH_BTP, GG_SH_BTC, GG_SH_KQX, GG_SH_E3, GG_SH_NV8, GG_SH_HL, GG_SH_KINDS };
+enum { GG_SH_XH, GG_SH_W16, GG_SH_BTP, GG_SH_BTC, GG_SH_KQX, GG_SH_E3, GG_SH_NV8, GG_SH_HL, GG_SH_SKP, GG_SH_KQX2, GG_SH_XH2, GG_SH_KINDS };
 typedef struct gg_shared {
     void *p;
     size_t n;
@@ -387,6 +387,22 @@ typedef struct gg_shared {
     struct gg_shared *next;
 } gg_shared;
 static gg_shared *gg_sh;        /* the newest first */
+
+/* The bytes of the scratches of the programs by kind (GG_SH_*: xh w16 btp btc kqx e3 nv8 hl skp kqx2 xh2; their
+ * owned and big classes summed in), into out (n of them); the count of kinds. A measure. */
+extern "C" int rc_gpu_scratch_bytes(int64_t *out, int n)
+{
+    for (int k = 0; k < n; ++k) {
+        out[k] = 0;
+    }
+    for (gg_shared *e = gg_sh; e != NULL; e = e->next) {
+        const int k = e->kind & 0xff;
+        if (k < n) {
+            out[k] += (int64_t)e->n;
+        }
+    }
+    return GG_SH_KINDS;
+}
 
 /* The rows of a window of the sort of a GP_KQ_GROUP_MOE of P pairs of MUL1
  * experts (e3_win): its act, act2 and de have these rows. */
@@ -464,6 +480,13 @@ static void gg_scratch_put(void *p)
     }
 }
 
+/* The version of the opcode table this library was built from (GP_TABLE_VERSION): runtime.lib checks it
+ * at the load (opcodes.check_lib). */
+extern "C" int64_t rc_gpu_table_version(void)
+{
+    return (int64_t)GP_TABLE_VERSION;
+}
+
 /* rc_gpu_load; *made: the program as far as it got (freed by rc_gpu_load when this fails). */
 static void *gg_load(const int64_t *prog, int use_graph, gg_prog **made)
 {
@@ -488,6 +511,7 @@ static void *gg_load(const int64_t *prog, int use_graph, gg_prog **made)
     g->i8 = (use_graph & 4) ? ((use_graph & 16) ? 2 : 1) : 0;
     g->atc = (use_graph & 8) && gg_caps.tc ? 1 : 0;
     g->x1 = (use_graph & 32) && gg_caps.tc ? 1 : 0;
+    g->sk = (use_graph & 64) && gg_caps.tc ? 1 : 0;
     size_t env_b = (size_t)(g->n_env > 0 ? g->n_env : 1) * sizeof(int64_t);
     size_t code_b = (size_t)g->n_code * sizeof(gp_rec);
     g->hcode = (gp_rec *)malloc(code_b);
@@ -632,7 +656,34 @@ static void *gg_load(const int64_t *prog, int use_graph, gg_prog **made)
         snprintf(gg_error, sizeof(gg_error), "rc_gpu_load: no memory for the float16 scratch");
         return NULL;
     }
+    {
+        /* (a branch's records, GP_F_SIDE: an xh of their own, as kqx2) */
+        int side = 0;
+        for (int pc = 0; pc < g->n_code; ++pc) {
+            side |= (g->hcode[pc].flags & GP_F_SIDE) != 0;
+        }
+        if (need > 0 && side && (g->xh2 = (__half *)gg_scratch_get(GG_SH_XH2, xh_b, 0)) == NULL) {
+            snprintf(gg_error, sizeof(gg_error), "rc_gpu_load: no memory for the float16 scratch of a branch");
+            return NULL;
+        }
+    }
     g->xh_n = need;
+    /* the parts of the split products (gg_gemm_bf16_sk) */
+    size_t sneed = 0;
+    for (int pc = 0; g->sk && bf16_tc_on() == 1 && pc < g->n_code; ++pc) {
+        const gp_rec *r = g->hcode + pc;
+        if (r->op == GP_KQ_LINEAR && r->tag[8] != GP_T_SLOT && r->v[8] > MT_MAX &&
+            (r->v[5] == KQ_BF16 || (r->v[5] == KQ_BF12 && bf12_sk_ok((int)r->v[8], (int)r->v[7])))) {
+            int S = bf16_sk_splits((int)r->v[8], (int)r->v[6], (int)r->v[7]);
+            size_t n = S > 1 ? (size_t)S * (size_t)r->v[8] * (size_t)r->v[6] : 0;
+            sneed = n > sneed ? n : sneed;
+        }
+    }
+    if (sneed > 0 && (g->skp = (float *)gg_scratch_get(GG_SH_SKP, sneed * sizeof(float), 0)) == NULL) {
+        snprintf(gg_error, sizeof(gg_error), "rc_gpu_load: no memory for the parts of the split products");
+        return NULL;
+    }
+    g->skp_n = sneed;
     /* The bfloat16 rows of the KQ_BF12 matrices of large groups (gg_gemm_bf12),
      * in chunks of at most 16M values (32 MB). */
     size_t wneed = 0, mneed = 0;
@@ -698,9 +749,11 @@ static void *gg_load(const int64_t *prog, int use_graph, gg_prog **made)
         } else if (r->op == GP_KQ_MULTI) {
             n = (size_t)r->v[2] * (size_t)r->v[1];
         } else if (r->op == GP_KQ_GROUP_MOE) {
+            /* (the int8 act of a window of the pairs, qmoe_win, or of them all) */
             size_t t = (size_t)r->v[3], P = t * (size_t)r->v[4] + t;
+            size_t W = (size_t)qmoe_win((int64_t)P, (int)r->v[11], (int)r->v[12], r->v[13] != 0);
             n = t * (size_t)r->v[6];
-            n = P * (size_t)r->v[7] > n ? P * (size_t)r->v[7] : n;
+            n = W * (size_t)r->v[7] > n ? W * (size_t)r->v[7] : n;
         } else if (r->op == GP_KQ_HOT_MOE) {
             /* the int8 x of the t tokens, then the int8 act of the pairs */
             size_t t = (size_t)r->v[16], P = t * (size_t)r->v[11] + t;
@@ -730,10 +783,26 @@ static void *gg_load(const int64_t *prog, int use_graph, gg_prog **made)
             hot |= g->hcode[pc].op == GP_KQ_HOT_MOE;
         }
         /* (and the KQ_Q4X experts of GP_MOE_GPU: int16 unless the program asks for int8) */
-        g->kqx_lo = g->i8 == 2 || !gg_caps.tc || hot || (q4x_moe && g->i8 == 0 && q4x_x2_on());
+        /* (and Inkling's prompt rows of KQ_NVX experts: their int16 form on the tensor cores, k_ink_qmoe_x2) */
+        int grp = 0;
+        for (int pc = 0; pc < g->n_code && (gg_moe_rot & 16); ++pc) {
+            grp |= g->hcode[pc].op == GP_KQ_GROUP_MOE;
+        }
+        g->kqx_lo = g->i8 == 2 || !gg_caps.tc || hot || grp || (q4x_moe && g->i8 == 0 && q4x_x2_on());
         if ((g->kqx = (int8_t *)gg_scratch_get(GG_SH_KQX, kneed + kneed / 32 * 8 + (g->kqx_lo ? kneed : 0), 0)) ==
             NULL) {
             snprintf(gg_error, sizeof(gg_error), "rc_gpu_load: no memory for the int8 scratch");
+            return NULL;
+        }
+        /* the records of a branch (GP_F_SIDE) quantize their x into a scratch of their own: the stream's
+         * records beside them use kqx at the same time */
+        int side = 0;
+        for (int pc = 0; pc < g->n_code; ++pc) {
+            side |= (g->hcode[pc].flags & GP_F_SIDE) != 0;
+        }
+        if (side && (g->kqx2 = (int8_t *)gg_scratch_get(GG_SH_KQX2, kneed + kneed / 32 * 8 + (g->kqx_lo ? kneed : 0),
+                                                        0)) == NULL) {
+            snprintf(gg_error, sizeof(gg_error), "rc_gpu_load: no memory for the int8 scratch of a branch");
             return NULL;
         }
     }
@@ -834,7 +903,7 @@ int rc_gpu_ko_table(const void *hi, const void *lo, int rd, int half, int nhi)
 {
     ko_tab t = {(const float2 *)hi, (const float2 *)lo, rd, half, nhi};
     CK(cudaStreamSynchronize(gg_stream));
-    CK(cudaMemcpyToSymbol(g_ko, &t, sizeof(t)));
+    CK(RC_TO_SYMBOL(g_ko, &t, sizeof(t)));
     return 0;
 }
 
@@ -843,7 +912,7 @@ int rc_gpu_set_reuse(int on)
 {
     /* In the order of the stream, so the steps before keep their setting. */
     gg_reuse_v = on;
-    CK(cudaMemcpyToSymbolAsync(g_reuse, &gg_reuse_v, sizeof(int), 0, cudaMemcpyHostToDevice, gg_stream));
+    CK(RC_TO_SYMBOL_ASYNC(g_reuse, &gg_reuse_v, sizeof(int), gg_stream));
     CK(cudaStreamSynchronize(gg_stream));
     return 0;
 }
@@ -1140,6 +1209,50 @@ int rc_gpu_embed_q4_rows(const void *table, const int *tok, float *out, int rows
     return 0;
 }
 
+/* k_embed_bf12_rows: rows rows of a KQ_BF12 token table (tok: rows device ints, -1 for zeros) times
+ * scale into out. Device addresses; the call does not wait. */
+int rc_gpu_embed_bf12_rows(const void *table, const int *tok, float *out, int rows, int cols, float scale)
+{
+    if (cols % 32 != 0) {
+        snprintf(gg_error, sizeof(gg_error), "rc_gpu_embed_bf12_rows: cols %d not a multiple of 32", cols);
+        return -1;
+    }
+    k_embed_bf12_rows<<<rows, 128, 0, gg_stream>>>((const uint8_t *)table, tok, out, cols, scale);
+    CK(cudaGetLastError());
+    return 0;
+}
+
+/* The output head of a KQ_BF12 matrix w (k_bf12_head), as rc_gpu_q4_head: x (nx rows, 16-byte aligned),
+ * out (nx x rows), the soft cap cap. cols a multiple of 32. */
+int rc_gpu_bf12_head(const void *w, const float *x, float *out, int rows, int cols, float cap, int nx)
+{
+    if (nx < 1 || nx > HEAD_MAX) {
+        snprintf(gg_error, sizeof(gg_error), "rc_gpu_bf12_head: 1 to %d rows of x", HEAD_MAX);
+        return -1;
+    }
+    if ((uintptr_t)x % 16 != 0 || cols % 32 != 0) {
+        snprintf(gg_error, sizeof(gg_error), "rc_gpu_bf12_head: x not 16-byte aligned or cols %d", cols);
+        return -1;
+    }
+    const uint8_t *wb = (const uint8_t *)w;
+#define BH(NT, R) k_bf12_head<NT, R><<<(unsigned)cdiv(rows, KQ_RPB * R), 32 * KQ_RPB, 0, gg_stream>>>( \
+        wb, x, out, rows, cols, cap, nx)
+    if (nx <= 1) {
+        BH(1, 4);
+    } else if (nx <= 2) {
+        BH(2, 4);
+    } else if (nx <= 4) {
+        BH(4, 4);
+    } else if (nx <= 8) {
+        BH(8, 4);
+    } else {
+        BH(16, 2);
+    }
+#undef BH
+    CK(cudaGetLastError());
+    return 0;
+}
+
 /* The best token of each of the rows of x (k_argmax_rows) into out (rows
  * ints). Device addresses; the call does not wait for the GPU. */
 int rc_gpu_argmax_rows(const float *x, int rows, int vocab, int *out)
@@ -1212,9 +1325,12 @@ int rc_gpu_unload(void *handle)
     gg_scratch_put(g->btp);
     gg_scratch_put(g->btc);
     gg_scratch_put(g->kqx);
+    gg_scratch_put(g->kqx2);
+    gg_scratch_put(g->xh2);
     gg_scratch_put(g->e3);
     gg_scratch_put(g->nv8);
     gg_scratch_put(g->hl);
+    gg_scratch_put(g->skp);
     if (g->env_ev != NULL) {
         cudaEventDestroy(g->env_ev);
     }

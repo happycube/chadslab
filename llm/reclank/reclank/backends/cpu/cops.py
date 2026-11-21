@@ -408,6 +408,11 @@ try:
         _lib.rc_ct_set_rows4.restype = None
 except Exception:
     _lib = None
+if _lib is not None:
+    # a library of another opcode table fails here, not later on a misread record (out of the try: the
+    # fallback without C would hide it)
+    from reclank.ir.opcodes import check_lib as _check_table
+    _check_table(_lib, "rc_table_version", str(_path))
 
 HAVE_C = _lib is not None
 

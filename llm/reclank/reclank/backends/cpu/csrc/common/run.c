@@ -170,6 +170,16 @@ static int gp_team_plan(int n)
     if (k != n) {
         return 0;
     }
+    /* RECLANK_TEAM_MAIN0 (1): thread 0, the caller (the GPU's runner, which waits for the GPU's signals and
+     * writes the CPU's), stays on its own CPU, RECLANK_MAIN_CPU (out of the plan: the reserved CPUs), when
+     * that is on the node of the plan's first CPU: the runner then never moves to a CPU of the team, and
+     * the plan's first CPU is left free (with the plan's CPU the reserved one sat idle). */
+    const char *mv = getenv("RECLANK_MAIN_CPU"), *m0 = getenv("RECLANK_TEAM_MAIN0");
+    const int mc = mv ? atoi(mv) : -1;
+    if (!(m0 && m0[0] == '0') && mc >= 0 && mc < 4096 && kq_cpu_node_tab[mc] >= 0 &&
+        kq_cpu_node_tab[mc] == kq_cpu_node_tab[gp_team_cpu[0]] && CPU_ISSET(mc, &gp_start_mask)) {
+        gp_team_cpu[0] = mc;
+    }
     gp_team_n = n;
     return 1;
 }

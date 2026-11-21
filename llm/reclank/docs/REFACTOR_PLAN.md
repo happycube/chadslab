@@ -401,9 +401,14 @@ backends/cuda/csrc/
     enc/       encoders.cu
 ```
 
-The kernels go into one library per tier. A unity build file includes
-them all, so the compiler still sees one translation unit. The split is
-for readers. A kernel that one tier cannot run is guarded by its caps;
+The kernels go into one library per tier. The first form was a unity
+build file that included them all (one translation unit). Since then
+each kernel file is its own unit with an interface (F.cu and F.cuh,
+rc_all.cuh includes every interface; runtime/rt.cu the runtime unit),
+compiled in parallel to cached objects: a change of one kernel file
+builds its unit and the link (hy4.cu: about 6 s plus the link), where
+the one unit took 3 min (10 min when its nvcc ran on one CPU).
+RECLANK_CUDA_UNITY=1 keeps the one unit. A kernel that one tier cannot run is guarded by its caps;
 the build does not leave it out.
 
 ### 4.4 The work for each tier

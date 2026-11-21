@@ -40,7 +40,8 @@
 #define RC_DP4A 0
 #endif
 
-__device__ int rc_dp4a_emu_d;      /* 1: the scalar dp4a runs, 0: it traps (RECLANK_GPU_DP4A_EMU) */
+static __device__ int rc_dp4a_emu_d;      /* 1: the scalar dp4a runs, 0: it traps (RECLANK_GPU_DP4A_EMU) */
+RC_SYM(rc_dp4a_emu_d);
 
 /* __match_any_sync (sm_70 on): the lanes of mask whose v is the lane's. Before sm_70 (Pascal, Maxwell) each lane of
  * mask shows its v in turn (the lanes calling are those of mask, as __match_any_sync asks). */

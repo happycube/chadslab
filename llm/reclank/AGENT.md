@@ -13,8 +13,9 @@ is no PyTorch and no transformers in the runtime. Those libraries appear only
 in check scripts, where they build a reference.
 
 - The families: Gemma 4 (26B, 12B, E4B/E2B), Qwen3.6, Qwen3.8-Flash-Next
-  (NVFP4, EXL3, FP4-Local), DeepSeek V4.1 Flash, GLM-5.3-Flash and
-  Nemotron 3.5 Bolt.
+  (NVFP4, EXL3, FP4-Local), DeepSeek V4.1 Flash, GLM-5.3-Flash,
+  Nemotron 3.5 Bolt, Nemotron-Labs-Sigma (a diffusion model) and
+  Hy4-flash.
 - The weights run in the form of the file: GGUF K-quants, IQ2_XXS, NVFP4,
   MXFP8, EXL3, BF12 and others. A kernel reads the packed weights in place.
   No float32 copy of a weight is made.
@@ -48,9 +49,11 @@ reclank/                  the package
                           or #if blocks of the ISA inside one file
     cuda/build.py         the toolkit, the archs, the build
     cuda/runtime.py       GPUProgram, Mirror, the GPU memory
-    cuda/csrc/runtime/    runner.cu (the opcode switch), graphs, copies
+    cuda/csrc/runtime/    runner.cu (the opcode switch), graphs, copies;
+                          rt.cu: the runtime unit
     cuda/csrc/kernels/    the kernels by subject (gemm, attn, moe, quant,
-                          nemotron, ...); reclank_cuda.cu includes them all
+                          nemotron, ...): each F.cu a unit, F.cuh its
+                          interface; rc_all.cuh includes every interface
 start.sh                  the top-level start: ./start.sh MODEL (reclank/setup/start.py)
 server/                   the one OpenAI-compatible server (an engine a family)
 scripts/                  check_* (correctness), bench_* (speed),
@@ -81,7 +84,11 @@ docs/                     PROGRAMS.md, the plans, GPU_NOTES.md
 ### 3.1 To add an opcode
 
 1. Add it once to ir/opcodes.py (the name, the number, the operand text).
-   The header for C and CUDA is generated from it.
+   The header for C and CUDA is generated from it (python -m
+   reclank.ir.opcodes). The header has the version of the table
+   (GP_TABLE_VERSION: a hash of the names, codes and runners). Each library
+   gives the version of its build. Python refuses a library of another table
+   at the load (opcodes.check_lib).
 2. Add the CPU case to gp_step (common/interp.c) and its body. A body is
    called inside the OpenMP team of the program: use `#pragma omp for`,
    never a new `parallel` region.
@@ -177,8 +184,19 @@ the speed estimates, the phases. Keep its Status section up to date.
 - Kernels are `k_*`. Record kernels take (const gp_rec *r, const int64_t *e)
   and read operands with DP(type, i) and DI(i). Start them with
   PDL_START().
-- One library per arch, one translation unit (reclank_cuda.cu). Every
-  kernel must build for sm_61 (Pascal). Tensor-core forms (mma, ldmatrix,
+- One library per arch, built from units (cuda/build.py): each .cu of
+  csrc/kernels and runtime/rt.cu is a translation unit, compiled in
+  parallel to a cached object. A unit includes rc_all.cuh (every
+  interface) first. Macros, types, device functions and declarations go
+  in the .cuh of a file. Kernels and host functions go in its .cu.
+- A change of a .cu builds its unit and the link (seconds). A change of
+  a .cuh builds every unit. A template kernel that another unit launches
+  needs an explicit instantiation at the end of its .cu (the build names
+  it; build.py --instances writes it). Each unit has its own copy of a
+  __device__ variable: the host sets one with RC_SYM and RC_TO_SYMBOL
+  (runtime/head.cuh). RECLANK_CUDA_UNITY=1 builds the one translation
+  unit reclank_cuda.cu as before.
+- Every kernel must build for sm_61 (Pascal). Tensor-core forms (mma, ldmatrix,
   cp.async) are sm_80+ and are chosen at launch by the caps, with a dp4a or
   float fallback. RECLANK_GPU_CC=61 makes a newer card act as Pascal for
   tests.

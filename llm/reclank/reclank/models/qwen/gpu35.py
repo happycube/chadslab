@@ -160,6 +160,12 @@ MIX_GPU = int(os.environ.get("RECLANK_GPU_MIX_GPU", "300000"))
 MOE_ROWS_AUTO_T = 64
 
 
+def moe_hidden(cfg):
+    """The width of the experts' x: the hidden size, or the latent of a model whose experts run on a
+    projection of it (Hy4: moe_hidden 1536 of 3072; its program does the projections)."""
+    return getattr(cfg, "moe_hidden", None) or cfg.hidden_size
+
+
 def moe_rows_on(t):
     """The rows form for a group of t tokens (RECLANK_GPU_MOE_ROWS, read when a
     program compiles)."""
@@ -490,6 +496,8 @@ class QwenGPU(WarmPool, ProgramLRU):
     (layers x experts, or None) selects the first hot experts; else each
     layer starts with its first experts, and HotCache changes them."""
 
+    no_mix = False      # True: no mixed groups (a family of resident experts only: Inkling2GPU)
+
     warm_mode = WARM        # WarmPool (RECLANK_GPU_WARM)
     f20_first = True        # the F20 form of the first full layer where it can be (__init__: cfg.kv_f20)
     warm_short = WARM_SHORT
@@ -514,6 +522,9 @@ class QwenGPU(WarmPool, ProgramLRU):
         self.moe_x16 = bool(getattr(model, "moe_x16", MOE_X16))
         # the rows of a mixed group (MIX_SIZE, SMALL_MIX on a small GPU)
         self.mix_size = MIX_SIZE if _MIX_ENV or self.free0 >= SMALL_GPU else min(MIX_SIZE, SMALL_MIX)
+        if self.no_mix:
+            # (a family of resident experts only, Inkling2GPU: no mixed groups, no ring of their copies)
+            self.mix_size = 0
         # without the tensor cores (Pascal): the group records of attention
         # over the quantized caches as compile_qwen_step allows them
         model.attn_mt = has_tc()
@@ -548,10 +559,7 @@ class QwenGPU(WarmPool, ProgramLRU):
         else:
             # The bytes of one expert of each matrix (gate, up, down), the most
             # over the layers.
-            self.per = [max(getattr(m, "nb", None) or m.data.nbytes // E
-                            for m in (model.M("layers.%d.mlp.switch_mlp.%s" % (i, n))
-                                      for i in self.moe_layers))
-                        for n in ("gate_proj", "up_proj", "down_proj")]
+            self.per = self._expert_per(model)
             per = sum(self.per)
             if hot_gb is None and os.environ.get("RECLANK_GPU_HOT_GB"):
                 hot_gb = float(os.environ["RECLANK_GPU_HOT_GB"])
@@ -577,9 +585,10 @@ class QwenGPU(WarmPool, ProgramLRU):
                     # The ring keeps MIX_RING experts (a ring of 189 gave 367 tok/s at
                     # 32K, of 0 to 3 267); with the BF12 experts of the weightkeeper
                     # (7.5 MB) the two buffers (7.7 GB) left 1 slot a layer.
-                    n = int(max(1, (room - MIX_RING * per) // (L * per)))
+                    n = int(max(1, (room - MIX_RING * per) // (self._pool_layer_count(model) * per)))
                 else:
-                    n = int(max(1, (room - 2 * E * per) // ((L - 2) * per)))
+                    Lp = self._pool_layer_count(model)
+                    n = int(max(1, (room - 2 * E * per) // ((Lp - 2) * per)))
             else:
                 n = int(max(1, hot_gb * 1e9 // (L * per)))
             self.n_slots = n = min(E, n)
@@ -617,11 +626,20 @@ class QwenGPU(WarmPool, ProgramLRU):
 
                     def on_node(i, j, nd):
                         return mats[i][j].data if nd == gnode else self.numa_mats1[i][names[j]]
-                self.parts = moe_parts.ExpertParts.make(mats, E, cfg.hidden_size, cfg.moe_inter, on_node)
+                self.parts = moe_parts.ExpertParts.make(mats, E, moe_hidden(cfg), cfg.moe_inter, on_node)
             self._register_experts()
             self._calib_nodes()
         self._host_keys = set(self.__dict__)        # the host half (runtime.remake)
         self._device_init()
+
+    def _expert_per(self, model):
+        """The bytes of one expert of each matrix (gate, up, down): the blocks of the pool (ExpertPool)
+        and the budget of the slots. The most over the layers; a layer whose experts do not fit them
+        keeps a store of its own (_store)."""
+        E = self.cfg.num_experts
+        return [max(getattr(m, "nb", None) or m.data.nbytes // E
+                    for m in (model.M("layers.%d.mlp.switch_mlp.%s" % (i, n)) for i in self.moe_layers))
+                for n in ("gate_proj", "up_proj", "down_proj")]
 
     def _device_state(self):
         """The device half's state of the programs, empty (the load, a reload)."""
@@ -922,6 +940,12 @@ class QwenGPU(WarmPool, ProgramLRU):
         """The cache classes of a context on the GPU (their arrays go there)."""
         from reclank.models.qwen.qwen35 import QwenCache
         return (QwenCache,)
+
+    def _pool_layer_count(self, model):
+        """The layers whose experts take the pool's blocks (the slots' budget): all of them by default; a
+        family whose layers of larger experts keep stores of their own (counted with _dense_bytes) gives
+        fewer (Inkling2GPU)."""
+        return self.L
 
     def _kv_bytes(self, ctx):
         """The bytes of the caches of ctx tokens: the bytes of a token (the
@@ -1394,7 +1418,7 @@ class QwenGPU(WarmPool, ProgramLRU):
                 "layers.%d.mlp.switch_mlp.%s" % (i, n)).type) for n in ("gate_proj", "up_proj", "down_proj")),
                 None) for i in layers])
         cfg = self.cfg
-        k, E, hidden, inner = cfg.top_k, cfg.num_experts, cfg.hidden_size, cfg.moe_inter
+        k, E, hidden, inner = cfg.top_k, cfg.num_experts, moe_hidden(cfg), cfg.moe_inter
         ncold = max(1, k // 2)
         t0 = time.time()
         cops._lib.rc_kq_set_node0_share(0.5)
@@ -1584,9 +1608,25 @@ class QwenGPU(WarmPool, ProgramLRU):
     def _pack(self, prog):
         """Pack the temporaries of a finished program (alloc.pack) into an
         arena of the model (alloc.Arenas: one for the step and the small
-        groups, one for the large groups)."""
+        groups, one for the large groups). A program of a prompt that needs a
+        larger arena than the large groups' makes a new one, and the programs
+        on the old one go (they are made again on the new one when a prompt
+        needs them): two arenas of Hy4-flash's mixed groups of 1024 and 4096
+        rows held 0.42 + 0.86 GB."""
         self._lpool = None
-        return self.arenas.pack(prog, prog.tokens)
+        tokens = prog.tokens
+        old = self.arenas.arena_for(tokens)
+        prog = self.arenas.pack(prog, tokens)
+        new = self.arenas.arena_for(tokens)
+        if tokens > MT and old is not None and new is not old:
+            for name in ("mix_progs", "groups", "mtp_progs"):
+                d = getattr(self, name, None) or {}
+                for key, (p, g) in list(d.items()):
+                    if getattr(p, "arena", None) is old:
+                        self._lru.pop((name, key), None)
+                        self._free_program(p, g)
+                        d.pop(key)
+        return prog
 
     def _compile(self, t, verify=False, fetch=False):
         self._pool = {}
@@ -1634,15 +1674,18 @@ class QwenGPU(WarmPool, ProgramLRU):
         lay = [hc.layers[r]["layer"] for r in idx]
         hc.score_group(idx, sel[lay, :rows].transpose(1, 0, 2))
 
-    def _moe_split(self, prog, i, h, idx, val, slog, out, cold=None):
+    def _moe_split(self, prog, i, h, idx, val, slog, out, cold=None, side=None):
         """The hot experts and the shared expert on the GPU, the cold experts
         on the CPU at the same time (a step, or a group that does not copy
         the experts). cold (a step): the cold list whose selection part (for
         HotCache) the router wrote (gpu38 HOT_SWAP); else HOT_SPLIT writes
-        the selection."""
+        the selection. side (or None): emits records that do not need the
+        experts (Hy4's shared expert), after the hot experts and before the
+        wait for the CPU's task, so the GPU runs them while the CPU runs the
+        cold experts."""
         cfg = self.cfg
         st = self.stores[i]
-        k, E, hidden, inner = cfg.top_k, cfg.num_experts, cfg.hidden_size, cfg.moe_inter
+        k, E, hidden, inner = cfg.top_k, cfg.num_experts, moe_hidden(cfg), cfg.moe_inter
         t = h.shape[0]
         z = lambda *sh: P.lazy_zeros(sh)  # noqa: E731
         if self.resident and cold is None:
@@ -1656,6 +1699,8 @@ class QwenGPU(WarmPool, ProgramLRU):
                       self._tmp("act2", lambda: z(pairs, inner)),
                       self._tmp("de", lambda: z(pairs, hidden)), out, k, inner, hidden, gm.type,
                       dm.type, t, *shared, stype, slog)
+            if side is not None:
+                side()
             return
         hp = self._buf("hp", lambda: pinned((t, hidden), free=True))
         zdev = getattr(self, "zc_dev", {}).get(i)
@@ -1723,6 +1768,8 @@ class QwenGPU(WarmPool, ProgramLRU):
                   de, gpu_part, k, inner, hidden, gm.type,
                   dm.type, t, *shared, stype, slog,
                   *((zc, zdev["table"]) if zc is not None else ()))
+        if side is not None:
+            side()
         # The CPU part: the cold experts, on the pinned copies.
         cc = P.Program()
         # A step or a verify group (t <= 4): KQ_MOE takes the float rows (act
@@ -1804,7 +1851,7 @@ class QwenGPU(WarmPool, ProgramLRU):
         start when layer i is done with the buffer."""
         cfg = self.cfg
         st = self.stores[i]
-        k, E, hidden, inner = cfg.top_k, cfg.num_experts, cfg.hidden_size, cfg.moe_inter
+        k, E, hidden, inner = cfg.top_k, cfg.num_experts, moe_hidden(cfg), cfg.moe_inter
         t = h.shape[0]
         P_ = t * k + t
         tg, tu, td, _ranges = self.tables[i]
@@ -1814,7 +1861,7 @@ class QwenGPU(WarmPool, ProgramLRU):
         work = self._buf("work", lambda: np.zeros(8 + 2 * (E + 2) + 2 * P_ + 3 * tiles, np.int32))
         z = lambda *sh: P.lazy_zeros(sh)  # noqa: E731
         prog.emit(P.FETCH_WAIT, i)
-        W = self._pair_rows(P_, gm.type, dm.type)
+        W = self._pair_rows(P_, gm.type, dm.type, shared[0] is not None)
         prog.emit(P.KQ_GROUP_MOE, h, val, idx, t, k, E, hidden, inner, tg, tu, td, gm.type,
                   dm.type, *shared, stype, slog, work,
                   self._tmp("act", lambda: z(W, 2 * inner)), self._tmp("act2", lambda: z(W, inner)),
@@ -1825,14 +1872,19 @@ class QwenGPU(WarmPool, ProgramLRU):
             prog.emit(P.FETCH, ranges, len(ranges), i + 2, i % 2)
 
     @staticmethod
-    def _pair_rows(P_, gtype, dtype):
+    def _pair_rows(P_, gtype, dtype, shared=False):
         """The rows of act, act2 and de of a GP_KQ_GROUP_MOE of P_ pairs: a
         window of its sort for MUL1 experts (the runner's e3_win,
-        RECLANK_GPU_E3_WIN), else P_."""
+        RECLANK_GPU_E3_WIN), or on the tensor cores with no shared expert in
+        the record (qmoe_win, RECLANK_GPU_MOE_WIN), else P_."""
+        import ctypes
         from reclank.formats.exl3 import KQ_E3_BASE
         if not all(KQ_E3_BASE < ty <= KQ_E3_BASE + 8 for ty in (gtype, dtype)):
-            return P_
-        import ctypes
+            f = getattr(lib(), "rc_gpu_qmoe_win", None)
+            if f is None:
+                return P_
+            f.argtypes, f.restype = [ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int64
+            return int(f(P_, int(gtype), int(dtype), int(bool(shared))))
         f = lib().rc_gpu_e3_win
         f.argtypes, f.restype = [ctypes.c_int64], ctypes.c_int64
         return int(f(P_))
@@ -1950,7 +2002,7 @@ class QwenGPU(WarmPool, ProgramLRU):
         MTP layer of Qwen4GPU.mtp_mix)."""
         cfg = self.cfg
         st = self.stores[i]
-        k, E, hidden, inner = cfg.top_k, cfg.num_experts, cfg.hidden_size, cfg.moe_inter
+        k, E, hidden, inner = cfg.top_k, cfg.num_experts, moe_hidden(cfg), cfg.moe_inter
         t = h.shape[0]
         z = lambda *sh: P.lazy_zeros(sh)  # noqa: E731
         hp = self._buf("hp", lambda: pinned((t, hidden), free=True))
@@ -2077,7 +2129,7 @@ class QwenGPU(WarmPool, ProgramLRU):
         work = self._buf("work", lambda: np.zeros(8 + 2 * (E + 2) + 2 * P_ + 3 * tiles, np.int32))
         gpu_part = self._tmp("gpu_part", lambda: z(t, hidden))
         # (MUL1 experts: the rows of a window of the sort, _pair_rows)
-        W = self._pair_rows(P_, gm.type, dm.type)
+        W = self._pair_rows(P_, gm.type, dm.type, shared[0] is not None)
         act = self._tmp("act", lambda: z(W, 2 * inner))
         act2 = self._tmp("act2", lambda: z(W, inner))
         de = self._tmp("de", lambda: z(W, hidden))
@@ -2669,6 +2721,10 @@ class QwenGPU(WarmPool, ProgramLRU):
             size = next((sz for sz in (256, 512, 1024, 2048, 4096)
                          if sz <= ms and sz >= min(rem, ms)
                          and sz <= room - pos - c0), 0)
+            if not size:
+                # (none that holds the rest fits in the cache: the largest that fits, and the rest after it)
+                size = max((sz for sz in (256, 512, 1024, 2048, 4096) if sz <= ms and sz <= room - pos - c0),
+                           default=0)
             if ms > 0 and rem >= MIX_MIN and size:
                 n = min(rem, size)
                 h = self.mix(ids[c0:c0 + n], pos + c0, size, media)

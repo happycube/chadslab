@@ -787,7 +787,9 @@ def load(opts, meta, worker=None):
             from reclank.models.nemotron.lanes import reserve_lane_cpu
             reserve_lane_cpu()
             reserve += LANE_GB
-        g = NemotronGPU(m, ctx=ctx, hot_gb=opts.hot_gb, counts=load_counts(path), reserve_gb=reserve)
+        g = NemotronGPU(m, ctx=ctx, hot_gb=opts.hot_gb, counts=load_counts(path), reserve_gb=reserve,
+                        ctx_fit=bool(getattr(opts, "ctx_fit", False)))
+        ctx = g.ctx             # (--ctx-fit: the largest that keeps every expert on the GPU)
         run = _gpu_runner(g, drafts, lili)
         if images:
             from reclank.models.nemotron.radio import RadioGPU

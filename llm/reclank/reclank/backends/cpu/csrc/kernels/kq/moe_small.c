@@ -34,6 +34,8 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
                               const int64_t *mats1, const int32_t *slot1, const int32_t *slot0, int x2,
                               int rows)
 {
+    /* gelu: bit 0 the tanh GELU of the gate (Gemma 4), bit 1 the clamped SwiGLU (act bit 512); else
+     * silu(gate) up */
     /* mats1 (or null): the copy of the experts on node 1: all of them (slot1
      * null), or a partial copy, expert e in slot slot1[e] of mats1 (-1: not
      * there). The threads of node 1 read it for those experts, and the
@@ -101,6 +103,12 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
     /* the sums of xn and an of a pair: one plane, or with x2 (KQ_NVX) both */
     const size_t xns = (size_t)(hidden / 16) * (x2 && ngu == 16 ? 2 : 1);
     const size_t ans = (size_t)(inner / 16) * (x2 && ndn == 16 ? 2 : 1);
+    /* one token (a decode step; not KQ_BF12 or the units of 16 rows): every pair's x is the token's (tq,
+     * ts, tm, tq2: no copy of it for each pair in the single region, 4 us of a layer's), and with the rows
+     * form the down tasks write each pair's row in out (its index in the list: pair_tok holds it) in place
+     * of de, so no moe_rows and its barriers after them (about 10 us). The same values. */
+    const int one = t == 1 && !bf12 && ngu != 16;
+    const int direct = one && rows;
     #pragma omp single
     {
         double sb0 = mprof ? omp_get_wtime() : 0.0;
@@ -159,7 +167,7 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
                 continue;
             }
             int pos = start[e] + cnt[e]++;
-            pair_tok[pos] = q / k;
+            pair_tok[pos] = one ? q : q / k;    /* (one token: the pair's index, the row of out) */
             pair_of[q] = pos;
         }
         if (shared) {
@@ -172,7 +180,7 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
         *nused_p = nu;
         double sb3 = mprof ? omp_get_wtime() : 0.0;
         /* the rows of the pairs, and the counters of the used experts */
-        for (int q = 0; q < start[ne]; ++q) {
+        for (int q = 0; q < (one ? 0 : start[ne]); ++q) {
             int j = pair_tok[q];
             if (bf12) {
                 /* the float32 rows for the KQ_BF12 matrices (in de, which the
@@ -222,12 +230,26 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
      * partial copy on node 1 (strict): the threads of node 1 take only the
      * experts of the copy (the last nA.. of used): kq_share_range_strict,
      * or a slot for each thread that takes its tasks with kq_next_task. */
-    const int st1 = t == 1 && !dyn;
+    /* RECLANK_MOE_STATIC_T (4): the static split of a step for groups of up to this many tokens too. A
+     * task of an expert of 2 tokens costs about one of 1 (the weights are read once), and the dynamic
+     * ranges of 8 tasks (27 KB of rows each, then a jump) left the prefetchers cold: a verify group of 2
+     * of Hy4-flash 2.0 to 4.3 ms a layer dynamic, 0.74 static; its step 139 -> 55 ms. */
+    static int static_t = -1;
+    if (static_t < 0) {
+        const char *v = getenv("RECLANK_MOE_STATIC_T");
+        static_t = v ? atoi(v) : 4;
+    }
+    const int st1 = (t == 1 || t <= static_t) && !dyn;
     const int strict = (mats1 != NULL && slot1 != NULL) || slot0 != NULL;
     const int nA = nused_p[1], nAB = nused_p[1] + nused_p[6];
     const int qd = strict && !st1;      /* the dynamic loops by kq_next_task */
-    omp_set_schedule(qd ? omp_sched_static : t > 1 || dyn ? omp_sched_dynamic : omp_sched_static,
-                     qd ? 1 : t > 1 ? 8 : (dyn ? dyn : 0));
+    /* The dynamic loops (a group, or RECLANK_MOE_DYN) take ranges of dynC tasks, so a thread adds its
+     * run of an expert's tasks to done[e] once (as the static ranges of a step), not each task: with
+     * one task an iteration every thread of both sockets added to the same expert's counter at the
+     * same time (a verify group of 2 of Hy4-flash: 5.7 us a task of 4 rows, 2.7 ms a layer). */
+    const int dynC = st1 || qd ? 0 : t > 1 ? 8 : (dyn ? dyn : 8);
+    /* (st1: one iteration for each thread, its own range: static) */
+    omp_set_schedule(qd || st1 ? omp_sched_static : omp_sched_dynamic, qd ? 1 : st1 ? 0 : 1);
     int glo = 0, ghi = 0, dlo = 0, dhi = 0;
     if (st1 && strict) {
         kq_share_range_strict(nu * per_gu, nA * per_gu, nAB * per_gu, &glo, &ghi);
@@ -239,8 +261,8 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
     double tbusy = 0.0;
     int pn = 0;     /* this thread's tasks of the expert of the run, not yet in done */
     #pragma omp for schedule(runtime) nowait
-    for (int x0 = 0; x0 < (st1 || qd ? omp_get_num_threads() : nu * per_gu); ++x0) {
-      int xa = st1 ? glo : x0, xb = st1 ? ghi : x0 + 1;
+    for (int x0 = 0; x0 < (st1 || qd ? omp_get_num_threads() : (nu * per_gu + dynC - 1) / dynC); ++x0) {
+      int xa = st1 ? glo : x0 * dynC, xb = st1 ? ghi : (xa + dynC < nu * per_gu ? xa + dynC : nu * per_gu);
       if (qd) {
           xa = kq_task_or_end(&nused_p[2], nA * per_gu, &nused_p[3], nAB * per_gu, &nused_p[7], nu * per_gu, on1);
           xb = INT_MAX;
@@ -271,9 +293,9 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
             kq_rows_bf12_f(w + (size_t)r * rb, rb, ngu, hidden, de + (size_t)s0 * hidden,
                            (size_t)hidden, n, act + (size_t)s0 * 2 * inner + rr, (size_t)2 * inner);
         } else {
-            kq_rows_n2(w + (size_t)r * rb, rb, m.type, ngu, hidden, xq + (size_t)s0 * hidden,
-                       xs + (size_t)s0 * nph, xm + (size_t)s0 * 2 * nph, xn + (size_t)s0 * xns,
-                       x2 ? xq2 + (size_t)s0 * hidden : NULL, n,
+            kq_rows_n2(w + (size_t)r * rb, rb, m.type, ngu, hidden, one ? tq : xq + (size_t)s0 * hidden,
+                       one ? ts : xs + (size_t)s0 * nph, one ? tm : xm + (size_t)s0 * 2 * nph, xn + (size_t)s0 * xns,
+                       x2 ? (one ? tq2 : xq2 + (size_t)s0 * hidden) : NULL, n,
                        act + (size_t)s0 * 2 * inner + rr, (size_t)2 * inner);
         }
         /* done[e]: one add for a run of tasks of expert e (a static range:
@@ -296,11 +318,16 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
             /* the last task of expert e: its act and int8 act */
             for (int q = s0; q < s0 + n; ++q) {
                 float *a = act + (size_t)q * 2 * inner;
-                if (gelu) {
+                if (gelu & 1) {
                     for (int i = 0; i < inner; ++i) {
                         float v = a[i];
                         a[i] = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v))) *
                                a[inner + i];
+                    }
+                } else if (gelu & 2) {
+                    /* the clamped SwiGLU (kq_moe_body act bit 512) */
+                    for (int i = 0; i < inner; ++i) {
+                        a[i] = ma_silu(fminf(a[i], 10.f)) * fminf(fmaxf(a[inner + i], -10.f), 10.f);
                     }
                 } else {
                     for (int i = 0; i < inner; ++i) {
@@ -342,8 +369,8 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
         }
     }
     #pragma omp for schedule(runtime) nowait
-    for (int x0 = 0; x0 < (st1 || qd ? omp_get_num_threads() : nu * per_dn); ++x0) {
-      int xa = st1 ? dlo : x0, xb = st1 ? dhi : x0 + 1;
+    for (int x0 = 0; x0 < (st1 || qd ? omp_get_num_threads() : (nu * per_dn + dynC - 1) / dynC); ++x0) {
+      int xa = st1 ? dlo : x0 * dynC, xb = st1 ? dhi : (xa + dynC < nu * per_dn ? xa + dynC : nu * per_dn);
       if (qd) {
           xa = kq_task_or_end(&nused_p[4], nA * per_dn, &nused_p[5], nAB * per_dn, &nused_p[8], nu * per_dn, on1);
           xb = INT_MAX;
@@ -375,7 +402,7 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
             kq_rows_n2(w + (size_t)r * rb, rb, m.type, ndn, inner, aq + (size_t)s0 * inner,
                        as + (size_t)s0 * npi, am + (size_t)s0 * 2 * npi, an + (size_t)s0 * ans,
                        x2 ? aq2 + (size_t)s0 * inner : NULL, n,
-                       de + (size_t)s0 * hidden + r, (size_t)hidden);
+                       (direct ? out + (size_t)pair_tok[s0] * hidden : de + (size_t)s0 * hidden) + r, (size_t)hidden);
         }
         if (kq_calib_on || mprof) {
             tbusy += omp_get_wtime() - tc;
@@ -391,11 +418,15 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
     if (mprof) {
         kq_mt[3][mtid] = omp_get_wtime();
     }
-    #pragma omp barrier
+    if (!direct) {
+        #pragma omp barrier
+    }
     if (mprof) {
         kq_mt[4][mtid] = omp_get_wtime();
     }
-    if (rows) {
+    if (direct) {
+        /* (the rows are in out: the region's end is the barrier) */
+    } else if (rows) {
         moe_rows(de, pair_of, t, k, hidden, out);       /* (act bit 64: no shared expert here) */
     } else {
         moe_combine(de, pair_of, val, shared_logit, shared, t, k, hidden, out);

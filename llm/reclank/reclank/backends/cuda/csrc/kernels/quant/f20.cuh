@@ -1,3 +1,4 @@
+#pragma once
 /* F20 rows (backends/cpu/csrc/kernels/kq/formats.c KQ_F20; k a multiple of 32): 16 significant bits of a
  * float32 value in 20 bits (a word of the sign and 15 bits of the mantissa, a nibble of the gap of its exponent
  * under the largest of its group of 32), and that largest exponent in a byte a group. The bytes of a row, the

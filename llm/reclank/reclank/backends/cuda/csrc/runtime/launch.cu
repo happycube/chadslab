@@ -1,18 +1,3 @@
-/* A value that sets the size of a launch. It must be a literal, because the
- * graph keeps the size of each launch. */
-static int64_t hlit(const gp_rec *r, int k, int *bad)
-{
-    if (r->tag[k] == GP_T_SLOT) {
-        *bad = 1;
-    }
-    return r->v[k];
-}
-
-static int64_t cdiv(int64_t a, int64_t b)
-{
-    return (a + b - 1) / b;
-}
-
 /* The rows of up to four matrices from operand m0, as k_int4_multi4 reads
  * them. */
 static int64_t multi4_rows(const gp_rec *r, int m0, int *bad)
@@ -1083,133 +1068,7 @@ static int al16(int64_t p)
     return p % 16 == 0;
 }
 
-/* The kernels of the media encoders (defined with their entry points below). */
-__global__ void k_enc_gemm(const float *x, const void *w, int wbf, const float *b, float *y,
-                           int n, int m, int k, float imin, float imax, float omin, float omax);
-__global__ void k_enc_gemm_f20tc(const float *x, const uint8_t *w, const float *b, float *y, int n, int m, int k,
-                                 float imin, float imax, float omin, float omax);     /* (tiles of 128 x 128) */
-struct RifeTmps;
-static void enc_rife_in(const gp_rec *r, const int64_t *e, int *bad, cudaStream_t s);
-static void enc_rife_out(const gp_rec *r, const int64_t *e, int *bad, cudaStream_t s);
-static void enc_conv_mm(const float *src, const int *idx, const float *w, const float *b, const float *res,
-                        const float *slope, float *y, int n, int m, int taps, int cin, const int *scat, int blk,
-                        int sms, cudaStream_t s, int wbf = 0);
-static void enc_conv3(const float *x, const int *groups, const float *w, const float *b, const float *res,
-                      const float *slope, float *y, int H, int W, int cin, int m, int up, int ng, float rs,
-                      cudaStream_t s);
-static void enc_sgemm(const float *x, const void *w, int f20, const float *b, float *y, int n, int m, int k,
-                      float imin, float imax, float omin, float omax, int sms, cudaStream_t s);
-static int kq_f20_linear(const float *x, const uint8_t *w, int rows, int cols, int t, float *out, cudaStream_t s);
-__global__ void k_enc_rms(const float *x, const float *w, float *y, int rows, int d, float eps);
-__global__ void k_enc_gelu_mul(const float *g, const float *u, float *y, int64_t n, int use_erf);
-__global__ void k_enc_lnorm(const float *x, const float *w, const float *b, float *y, int rows,
-                            int d, float eps);
-__global__ void k_enc_gelu(const float *x, float *y, int64_t n, int use_erf);
-__global__ void k_enc_add(float *x, const float *y, int64_t n, float sc);
-__global__ void k_enc_silu(const float *x, float *y, int64_t n);
-__global__ void k_enc_silu_mul(const float *g, const float *u, float *y, int64_t n);
-__global__ void k_enc_clamp(const float *x, float *y, int64_t n, float lo, float hi);
-__global__ void k_enc_bias_clamp(float *y, const float *b, int rows, int cols, float lo, float hi);
-__global__ void k_enc_mul_vec(const float *x, const float *vec, float *y, int rows, int cols);
-__global__ void k_enc_glu(const float *x, float *y, int rows, int cols);
-__global__ void k_enc_dwconv(const float *x, const float *w, float *y, int t, int c, int kw);
-__global__ void k_enc_local_attn(const float *q, const float *k, const float *v, const float *r,
-                                 const int *valid, float *o, int t, int heads, int hd, int span,
-                                 float cap);
-__global__ void k_enc_rope2d(float *x, const int *pos, const float *inv, int n, int heads, int hd);
-__global__ void k_enc_attn(const float *q, const float *k, const float *v, float *o,
-                           int n, int heads, int hd);
-__global__ void k_enc_rope1d(float *x, const int *pos, const float *inv, int n, int heads, int hd);
-__global__ void k_enc_gather(const float *x, const int *idx, float *y, int64_t nb, int cols);
-#define ELN_V 8
-__global__ void k_enc_lnorm_row(const float *x, const float *w, const float *b, float *y, int d, float eps);
-#define EGN_R 256
-__global__ void k_enc_gnorm_part(const float *x, int64_t rows, int cols, int cg, double *part);
-__global__ void k_enc_gnorm_stats(const double *part, int nch, double count, float eps, float *stats);
-__global__ void k_enc_gnorm_apply(const float *x, const float *w, const float *b, float *y, int64_t n, int cols,
-                                  int cg, const float *stats, int silu);
-__global__ void k_enc_rope_tab(float *x, const float *cs, const float *sn, int64_t n, int heads, int hd, int neox);
-__global__ void k_enc_snake(const float *x, const float *al, const float *be, float *y, int64_t n, int cols);
-__global__ void k_enc_elu(const float *x, float *y, int64_t n);
-__global__ void k_enc_bf16_pack(const float *x, uint16_t *y, int64_t n, int h);
-void enc_linear_w16h(const float *x, const uint16_t *w, const float *b, float *y, int n, int m, int k, float imin,
-                     float imax, float omin, float omax, cudaStream_t s);
-void enc_linear_w16i(const float *x, const uint8_t *w, const float *b, float *y, int n, int m, int k, float imin,
-                     float imax, float omin, float omax, cudaStream_t s);
-__global__ void k_enc_i16_pack(const float *x, uint8_t *y, int64_t rows, int cols);
-__global__ void k_enc_resize(const float *x, float *y, int64_t n, int64_t h, int64_t w, int64_t H, int64_t W,
-                             int64_t C, int mode, int64_t xs, int64_t xo, int64_t ys, int64_t yo);
-__global__ void k_enc_warp(const float *x, const float *fl, float *y, const float *gx, const float *gy, int64_t h,
-                           int64_t w, int64_t C, int64_t xs, int64_t xo, int64_t fs, int64_t fo, int64_t ys,
-                           int64_t yo, float dx, float dy, int zeros);
-__global__ void k_enc_prelu(const float *x, float *y, int64_t rows, int64_t cols, const float *a);
-__global__ void k_enc_mix(const float *x, float *y, int64_t n, int64_t xs, int64_t ao, int64_t bo, int64_t mo,
-                          int64_t C, int64_t ys, int64_t yo);
-__global__ void k_enc_unpack_u8p(const unsigned char *x, float *y, int64_t h, int64_t w, int64_t Hp, int64_t Wp,
-                                 int64_t C, float d);
-__global__ void k_enc_pack_u8c(const float *x, unsigned char *y, int64_t h, int64_t w, int64_t Wp, int64_t C,
-                               float s);
-__global__ void k_enc_resample_u8(const unsigned char *x, unsigned char *y, const int *bounds, const int *k,
-                                  int64_t outer, int64_t n, int64_t inner, int64_t sa, int64_t so, int64_t ks);
-__global__ void k_enc_take_u8(const unsigned char *x, unsigned char *y, const int *rows, const int *cols,
-                              int64_t nr, int64_t nc, int64_t w, int64_t C);
-__global__ void k_enc_block_sums_u8(const unsigned char *x, int *y, const int *ry0, const int *ry1, const int *rx0,
-                                    const int *rx1, int64_t nx, int64_t w);
-__global__ void k_dibr_splat(const float *s, unsigned long long *keys, int64_t H, int64_t W, float sign, float gap);
-__global__ void k_dibr_resolve(const float *img, const float *s, const unsigned long long *keys, float *zb,
-                               float *tmp, int64_t H, int64_t W, float sign);
-__global__ void k_dibr_stretch(const unsigned long long *keys, float *zb, float *tmp, int64_t H, int64_t W);
-__global__ void k_dibr_copy(const unsigned long long *keys, float *tmp, float *out, int64_t H, int64_t W,
-                            int64_t off, int64_t stride, int what);
-__global__ void k_dibr_fill(const unsigned long long *keys, const float *zb, const float *tmp, float *out, int64_t H,
-                            int64_t W, int64_t off, int64_t stride, int mode, float tol);
-__global__ void k_enc_pack_u8(const float *x, unsigned char *y, int64_t n);
-__global__ void k_enc_unpack_u8(const unsigned char *x, float *y, int64_t n, float d);
-__global__ void k_enc_resize_taps(const float *x, float *y, int64_t n, int64_t h, int64_t w, int64_t H, int64_t W,
-                                  int64_t C, int64_t ky, const int *iy, const float *wy, int64_t kx, const int *ix,
-                                  const float *wx);
-__global__ void k_transpose(const float *x, float *y, int rows, int cols);
-__global__ void k_softmax_rows(float *s, int n);
-__global__ void k_enc_scatter(const float *x, const int *idx, float *y, int n, int cols);
-#define EKV_C 128
-template <int NI>
-__global__ void k_enc_attn_kv_part(const float *q, const float *k, const float *v, const int *lo, const int *hi,
-                                   int heads, float *part, int kv_heads);
-__global__ void k_enc_attn_kv_join(const float *part, float *o, int heads, int hd, int S);
-template <int NR>
-__global__ void k_enc_gemv_f16(const float *x, const __half *w, const float *b, float *y, int m, int k, float imin,
-                               float imax, float omin, float omax);
-__global__ void k_enc_attn_bias(const float *q, const float *k, const float *v, float *o, const float *bias,
-                                const int *wt, int heads, int hd, int g, float scale);
-#define EAR_W 8
-#define EAR_K 32
-template <int NI>
-__global__ void k_enc_attn_range_t(const float *q, const float *k, const float *v, float *o,
-                                   const int *lo, const int *hi, int n, int heads, int kv_heads,
-                                   int hd_);
-#define EA_Q 64
-template <int HP>
-__global__ void k_enc_attn_tc(const __half *q, const __half *k, const __half *v, float *o, int n,
-                              int heads, int hd);
-template <int HP, int X1 = 0>
-__global__ void k_enc_attn_x2(const uint16_t *qp, const uint16_t *kp, const uint16_t *vp, size_t nE, size_t nEk,
-                              float *o, const int *lo, const int *hi, int n, int heads, int hd);
-#define EAX_SMEM(HP) ((size_t)4 * 64 * ((HP) + 8) * sizeof(uint16_t))   /* 4 planes of EA_K rows of HP + 8 */
-#define EAT_Q 128
-#define EAT_K 32
-template <int HP, int BQ, int NT, int MINB, bool HALF>
-__global__ void k_enc_attn_tile(const float *q, const float *k, const float *v, float *o, const int *lo, const int *hi,
-                                int n, int heads, int hd);
-/* Q, a step's K or V (rows of HP + 4; HALF: 64), P (rows of EAT_K + 4; HALF: EAT_K) */
-static void enc_block_mask(const float *qm, const float *km, const int *kr, const uint8_t *local, const int *ids,
-                           float *p, float *thr, int *bl, int nq, int nk, int nb, int heads, int hd, int64_t topk,
-                           int q0, int nq_all, int nsel, cudaStream_t s);
-static void enc_attn_blocks(const float *q, const void *k, const void *v, float *o, const int *bl, int nq, int heads,
-                            int hd, int nsel, int f16, int qb0, int nqb_all, cudaStream_t s, int *bad);
-static void enc_attn_tile(const float *q, const float *k, const float *v, float *o, const int *lo, const int *hi,
-                          int n, int heads, int hd, cudaStream_t s);
-#define EAT_SMEM(HP, BQ, HALF) ((size_t)((BQ) * (HP) + EAT_K * ((HALF) ? 64 : (HP) + 4) + \
-                                         (BQ) * ((HALF) ? EAT_K : EAT_K + 4)) * sizeof(float))
+/* The kernels and entry points of the media encoders: kernels/enc/encoders.cuh. */
 
 /* ENC_LINEAR of float32 W (and of F20 W) in k_enc_sgemm (the bits of k_enc_gemm, in larger
  * tiles) unless RECLANK_GPU_ENC_SGEMM=0. */
@@ -1221,18 +1080,6 @@ static int enc_sgemm_on(void)
         on = v == NULL || strcmp(v, "0") != 0;
     }
     return on;
-}
-
-static int enc_sms(void)
-{
-    static int n = 0;
-    if (n == 0) {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        n = n > 0 ? n : 1;
-    }
-    return n;
 }
 
 /* The encoders on the tensor cores (ENC_LINEAR, ENC_ATTN) unless
@@ -1247,11 +1094,3 @@ static int enc_tc_on(void)
     return on;
 }
 
-/* The float32 of a literal operand. */
-static float hlitf(const gp_rec *r, int k, int *bad)
-{
-    uint32_t u = (uint32_t)hlit(r, k, bad);
-    float f;
-    memcpy(&f, &u, sizeof(f));
-    return f;
-}

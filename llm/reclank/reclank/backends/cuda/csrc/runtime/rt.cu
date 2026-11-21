@@ -1,0 +1,15 @@
+/* The runtime unit (build.py): the runtime files in their order, after every interface. Their state
+ * (the streams, the programs, the copies, the graphs) stays in this unit. */
+#include "rc_all.cuh"
+#include "runtime/head.cu"
+#include "runtime/caps.cu"
+#include "runtime/host_cpu.cu"
+#include "runtime/experts.cu"
+#include "runtime/memory.cu"
+#include "runtime/launch.cu"
+#include "runtime/dump.cu"
+#include "runtime/runner.cu"
+#include "runtime/graphs.cu"
+#include "runtime/api.cu"
+#include "runtime/expert_dev.cu"
+#include "runtime/context.cu"

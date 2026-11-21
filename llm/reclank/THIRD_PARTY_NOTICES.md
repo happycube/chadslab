@@ -160,6 +160,19 @@ are not code notices: they are the models' own (reclank/setup/catalog.py lists t
   - `reclank/models/nemotron/model.py`: modeling_nemotron_h.py
   - `reclank/models/nemotron/radio.py`: image_processing_nemotron_h_omni.py, modeling_radio.py, modeling_nemotron_h_omni.py
 
+## NVIDIA Nemotron-Labs-Sigma checkpoint code
+
+- Source: https://huggingface.co/nvidia/Nemotron-Labs-Sigma-8B (the same code files as https://huggingface.co/nvidia/Nemotron-Labs-Sigma-8B-instruct)
+- License: NVIDIA Open Model License (the code files' own headers: "Licensed under the NVIDIA Open Model License")
+- Copyright:
+
+  - Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved. (modeling_nemotron_labs_sigma.py, configuration_nemotron_labs_sigma.py)
+
+- reclank files derived from it:
+
+  - `reclank/models/sigma/model.py`: modeling_nemotron_labs_sigma.py, configuration_nemotron_labs_sigma.py
+  - `reclank/models/sigma/sampler.py`: modeling_nemotron_labs_sigma.py (generate)
+
 ## NVIDIA Nemotron 3.5 Parse checkpoint code
 
 - Source: https://huggingface.co/nvidia/Nemotron-3.5-Parse

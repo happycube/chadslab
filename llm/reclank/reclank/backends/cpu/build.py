@@ -18,8 +18,13 @@ the #if blocks of the ISA inside them.
 The tier is RECLANK_CPU (scalar, avx2, avx2_vnni, avx512, avx512_vnni), or
 the old RECLANK_ARCH (avx2, avx512, vnni), else the best tier of the CPU.
 
+A prebuilt library of these sources (backends/libs.py: RECLANK_PREBUILT, else <tree>/prebuilt) is taken
+before the compiler is looked for.
+
     python -m reclank.backends.cpu.build --explain [TIER]    the files of a tier
     python -m reclank.backends.cpu.build --build [TIER]      build it
+    python -m reclank.backends.cpu.build --prebuilt DIR [TIER]   build it and copy it into DIR as the
+                                                             prebuilt library of these sources
 """
 from __future__ import annotations
 
@@ -31,7 +36,8 @@ import sys
 from pathlib import Path
 from shutil import which
 
-from reclank.backends.libs import build_lib, lib_dir, lib_ready
+from reclank.backends.libs import (build_lib, copy_prebuilt, find_prebuilt, lib_dir, lib_ready, prebuilt_dirs,
+                                    source_key)
 
 CSRC = Path(__file__).resolve().parent / "csrc"
 INCLUDE = Path(__file__).resolve().parents[1] / "include"
@@ -160,10 +166,22 @@ def compiler():
     return None
 
 
+def prebuilt_name(t):
+    """The file name of the prebuilt library of tier t (backends/libs.py): the key of the sources, the
+    files of the tier and its flags, not the compiler."""
+    paths = sorted(CSRC.rglob("*.c")) + sorted(INCLUDE.glob("*.h"))
+    return "libreclank_cpu_%s_src%s.so" % (t, source_key(paths, files(t) + FLAGS_COMMON + tier_flags(t) + [
+        sys.platform, platform.machine()]))
+
+
 def build(t=None):
     """Build the library of tier t when needed. Return its path, or None
     without a compiler."""
     t = t or tier()
+    if prebuilt_dirs():
+        pre = find_prebuilt(prebuilt_name(t))
+        if pre is not None:
+            return pre
     cc = compiler()
     if cc is None:
         return None
@@ -198,11 +216,30 @@ def main(argv):
     if "--build" in argv:
         print(build(t))
         return 0
+    if "--prebuilt" in argv:
+        # (__main__ puts "--prebuilt DIR" last, after the tier)
+        i = argv.index("--prebuilt")
+        if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+            print("--prebuilt DIR [TIER]")
+            return 2
+        out = argv[i + 1]
+        os.environ["RECLANK_PREBUILT"] = "off"     # (this machine's compiler)
+        lib = build(t)
+        if lib is None:
+            print("no C compiler")
+            return 1
+        print(copy_prebuilt(lib, out, prebuilt_name(t)))
+        return 0
     print(__doc__)
     return 0
 
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    out = []
+    if "--prebuilt" in args:
+        i = args.index("--prebuilt")
+        out = ["--prebuilt"] + args[i + 1:i + 2]
+        args = args[:i] + args[i + 2:]
     tier_arg = [a for a in args if not a.startswith("-")]
-    raise SystemExit(main([sys.argv[0]] + tier_arg + [a for a in args if a.startswith("-")]))
+    raise SystemExit(main([sys.argv[0]] + tier_arg + [a for a in args if a.startswith("-")] + out))

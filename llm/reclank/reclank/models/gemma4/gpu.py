@@ -66,13 +66,17 @@ def _fuse_kq(prog):
     of a few tokens on the same x one GP_KQ_MULTI (the query, the key, and
     the value; the gate and the up matrix). The values are the same."""
     recs = [r for r in prog.recs if r[0] != P.KQ_QUANT]
+    # (BF12 records stay KQ_LINEAR without the tensor cores: GP_KQ_MULTI there has only the generic
+    # k_kq_multi, the 12B's BF12 step on the P6000 85 -> 60 ms; KQ_LINEAR takes k_kq_linear_bf12)
+    solo = () if has_tc() else (57,)       # (formats.gguf.BF12)
     out, i = [], 0
     while i < len(recs):
         op, a = recs[i]
-        if op == P.KQ_LINEAR and a[8][0] == P.T_INT and a[8][1] <= MT_CPU and not P.kq_e3(a[5]):
+        if (op == P.KQ_LINEAR and a[8][0] == P.T_INT and a[8][1] <= MT_CPU and not P.kq_e3(a[5])
+                and a[5][1] not in solo):
             group, j = [a], i + 1
             while (j < len(recs) and recs[j][0] == P.KQ_LINEAR and recs[j][1][3] == a[3]
-                   and len(group) < 5 and not P.kq_e3(recs[j][1][5])):
+                   and len(group) < 5 and not P.kq_e3(recs[j][1][5]) and recs[j][1][5][1] not in solo):
                 group.append(recs[j][1])
                 j += 1
             if len(group) > 1:
@@ -2469,6 +2473,8 @@ class ModelGPU(WarmPool, ProgramLRU):
             return
         model = self.model
         e3 = getattr(model, "_head_e3", None)
+        kq = getattr(model, "_embed_kq", None)
+        vocab = None
         if e3 is not None:
             # the head of an EXL3 directory (lm_head, a KQ_E3 matrix): the
             # kernels of GP_KQ_LINEAR with the softcap (rc_gpu_e3_linear)
@@ -2479,6 +2485,12 @@ class ModelGPU(WarmPool, ProgramLRU):
                 return lib().rc_gpu_e3_linear(wp, K, vocab, hidden, x, rows, out, cap)
             self.head_fn = e3_head
             vocab = e3.rows
+        elif kq is not None:
+            # A BF12 file's token table (scripts/convert_gemma4_bf12.py): its rows as stored, the
+            # head k_bf12_head, the token rows k_embed_bf12_rows (_embed_gpu, the drafter's chain)
+            w = kq.data
+            self.head_fn = lib().rc_gpu_bf12_head
+            vocab = kq.rows
         elif model._embed_q6k is not None:
             w = np.ascontiguousarray(model._embed_q6k_bytes)
             self.head_fn = lib().rc_gpu_q6k_head
@@ -2488,8 +2500,8 @@ class ModelGPU(WarmPool, ProgramLRU):
             w = np.ascontiguousarray(model._embed_q).reshape(model._embed_q.shape[0], -1)
             self.head_fn = lib().rc_gpu_q4_head
         else:
-            raise RuntimeError("the GPU head needs a Q6_K or a Q4_0 head")
-        if e3 is None:
+            raise RuntimeError("the GPU head needs a Q6_K, a Q4_0 or a BF12 head")
+        if vocab is None:
             vocab = w.shape[0]
         if getattr(self, "host_logits", None) is None or self.host_logits.shape[1] != vocab:
             # the small buffers first: a call again after a MemoryError of
@@ -2504,12 +2516,19 @@ class ModelGPU(WarmPool, ProgramLRU):
     def _embed_gpu(self, g, prog, tokens, size):
         """Write the rows of the tokens (and zeros for the padding to size)
         into x of the program on the GPU, with the Q4_0 token table of the
-        head (gg_embed_q4_rows). Return False when the head is not Q4_0."""
+        head (gg_embed_q4_rows) or a BF12 file's (k_embed_bf12_rows). Return
+        False when the head is neither."""
         model = self.model
-        if not EMBED_GPU or model._embed_q6k is not None or model._embed_q is None \
-                or model._dtype != "int4":
+        kq = getattr(model, "_embed_kq", None)
+        if not EMBED_GPU or model._dtype != "int4":
             return False
-        if self.head is None and mem().room() < 2 * model._embed_q.nbytes:
+        if kq is not None:
+            table = kq
+        elif model._embed_q6k is None and model._embed_q is not None:
+            table = model._embed_q
+        else:
+            return False
+        if self.head is None and mem().room() < 2 * table.nbytes:
             return False        # little memory: the rows from the CPU (EMBED_GPU)
         self._load_head()
         if getattr(self, "embed_ids", None) is None or self.embed_ids.nbytes < 4 * size:
@@ -2520,9 +2539,9 @@ class ModelGPU(WarmPool, ProgramLRU):
         ids[len(tokens):] = -1
         _check(lib().rc_gpu_h2d(self.embed_ids.ptr, ids.ctypes.data, 4 * size))
         x = g.mirror.buffer_of(prog.names["x"]).ptr
-        _check(lib().rc_gpu_embed_q4_rows(self.head.ptr, self.embed_ids.ptr, x, size,
-                                      model.cfg.hidden_size,
-                                      float(np.float32(model.cfg.embed_scale))))
+        embed = lib().rc_gpu_embed_bf12_rows if kq is not None else lib().rc_gpu_embed_q4_rows
+        _check(embed(self.head.ptr, self.embed_ids.ptr, x, size, model.cfg.hidden_size,
+                     float(np.float32(model.cfg.embed_scale))))
         return True
 
     def _load_head_low(self, rows):
@@ -2662,7 +2681,8 @@ def room(g):
     model = getattr(g, "model", None)
     if getattr(g, "head", True) is None and model is not None and hasattr(model, "_embed_q6k"):
         # (an E4B's head program of _kq_head is on the GPU from the offload on)
-        w = model._embed_q6k_bytes if model._embed_q6k is not None else model._embed_q
+        w = model._embed_q6k_bytes if model._embed_q6k is not None else (
+            model._embed_q if model._embed_q is not None else getattr(model, "_embed_kq", None))
         free -= getattr(w, "nbytes", 0) or 0
     return max(0, free)
 
@@ -2871,7 +2891,7 @@ class GPUDrafter:
         hh = np.ascontiguousarray(h, dtype=np.float32).reshape(-1)
         _check(lib().rc_gpu_h2d(xin + bk * 4, hh.ctypes.data, bk * 4))
         if (DRAFT_CHAIN and getattr(tg, "head", None) is not None
-                and getattr(tg, "head_fn", None) is lib().rc_gpu_q4_head):
+                and getattr(tg, "head_fn", None) in (lib().rc_gpu_q4_head, lib().rc_gpu_bf12_head)):
             return self._draft_chain(target, tg, token, n, xin, tokbuf, eos_ids)
         out = []
         got = np.zeros(1, dtype=np.int32)
@@ -2896,7 +2916,8 @@ class GPUDrafter:
     def _draft_chain(self, target, tg, token, n, xin, tokbuf, eos_ids):
         """The n draft steps with no copy to the host between them: the
         embedding of each draft token comes from the Q4_0 head of the target
-        on the GPU (gg_embed_q4, the values of target.embed), and each token
+        on the GPU (gg_embed_q4, the values of target.embed; a BF12 head's:
+        k_embed_bf12_rows), and each token
         goes to a device array. One copy at the end brings the n tokens. The
         drafts after an end token are dropped. With stop, each step copies
         the probability of its draft to the host (4 bytes), and the steps end
@@ -2914,8 +2935,12 @@ class GPUDrafter:
         pbuf = self.g.mirror.buffer_of(self.prog.names["prob"]).ptr if self.stop > 0 else None
         prod = 1.0
         steps = n
+        bf12 = tg.head_fn is lib().rc_gpu_bf12_head
         for j in range(n):
-            _check(lib().rc_gpu_embed_q4(tg.head.ptr, tokbuf.ptr, xin, bk, scale))
+            if bf12:
+                _check(lib().rc_gpu_embed_bf12_rows(tg.head.ptr, tokbuf.ptr, xin, 1, bk, scale))
+            else:
+                _check(lib().rc_gpu_embed_q4(tg.head.ptr, tokbuf.ptr, xin, bk, scale))
             self.g.run()
             _check(lib().rc_gpu_d2d(self.chain_out.ptr + 4 * j, tokbuf.ptr, 4))
             if pbuf is not None:

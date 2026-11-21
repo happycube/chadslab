@@ -391,6 +391,12 @@ class Qwen4GPU(QwenGPU):
             ms = self.mix_size
             size = next((sz for sz in (256, 512, 1024, 2048, 4096)
                          if sz <= ms and sz >= min(rem, ms) and sz <= room - pos - c0), 0)
+            if not size:
+                # (none that holds the rest fits in the cache: the largest that fits, and the rest after
+                # it; the groups of _sizes run the cold experts of 256 rows on the CPU: a prompt of 4000
+                # in a cache of 4080, 2048 then 1952 rows, took 52 s against 13)
+                size = max((sz for sz in (256, 512, 1024, 2048, 4096) if sz <= ms and sz <= room - pos - c0),
+                           default=0)
             # FP4-Local (b12x): a prompt part of more than 64 tokens in a mixed group (A4), as vLLM's
             # prefill rows outside its CUDA graphs of 64 tokens (the plan's 2.2); the rest A16
             mn = 65 if getattr(self, "b12x", False) and "RECLANK_GPU_MIX_MIN" not in os.environ else MIX_MIN

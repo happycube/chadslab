@@ -2575,11 +2575,23 @@ def k_dg_split(c, idx, map, out=None):
 def k_dg_sample(c, z, probs, temp, ban, eos, u, ent, am, draw, pmax=None, praw=None):
     """(dg_sample z probs temp ban eos u ent am draw): DiffusionGemma's step on the rows of logits
     z (t x vocab, in place: z / temp, the end tokens eos -inf where ban): their softmax into
-    probs, and each row's entropy, argmax and the sample of the uniform u (a GPU record); pmax (or
+    probs, and each row's entropy, argmax and the sample of the uniform u (both runners); pmax (or
     None): each row's probability of its argmax; praw (or None): its probability under the raw
     logits (the model's: no temperature, no ban)."""
     t, vocab = z.shape
     c.p.emit(DG_SAMPLE, z, probs, temp, ban, eos, u, ent, am, draw, t, vocab, eos.size, pmax, praw)
+
+
+def k_sg_mean(c, probs, E, out=None):
+    """(sg_mean probs E): each row of probabilities (t x vocab) times the table E (vocab x 16, float32):
+    Nemotron-Labs-Sigma's estimate of the clean latent (the GPU: 64 parts of the vocabulary added in
+    order; the CPU: a row's sums in order)."""
+    t, vocab = probs.shape
+    ed = E.shape[1]
+    assert E.shape[0] == vocab and ed == 16, E.shape
+    out = c.buffer((t, ed)) if out is None else out
+    c.p.emit(SG_MEAN, probs, E, out, c.buffer((t * 64 * ed,)), t, vocab, ed)
+    return out
 
 
 def k_enc_conv3(c, lin, x, groups, H, W, up=0, slope=None, res=None, rs=1.0, out=None):

@@ -98,6 +98,30 @@ WRITES = {
     P.GLM_RING_PUT: (1,),
     P.GLM_DSP_ATTN: (5,),
     P.GLM_ATTN: (4,),
+    # Hy4 (kernels/hy4/hy4.cu): the hc ops write x and post (HY_HC_POST, HY_ENGRAM in place on H), the
+    # attention its output and partials, HY_KV the cache
+    P.HY_HC_PRE: (5, 6),
+    P.HY_HC_POST: (),
+    P.HY_KV: (),
+    P.HY_ATTN: (5, 11),
+    P.Q8_GLINEAR: (2,),
+    P.HY_ENGRAM_ROWS: (2,),
+    P.HY_ENGRAM: (),
+    P.HY_IDX_POOL: (),
+    P.HY_IDX_SCORE: (),
+    P.HY_EXPAND: (2, 3),
+    # Inkling 2 Mini (kernels/inkling/inkling.cu): INK_QR in place on q and r; INK_CONV its rows (or the
+    # cache, a slot)
+    P.INK_ATTN_RES: (4,),
+    P.INK_RMSCAT: (2,),
+    P.INK_GATE_MIX: (4,),
+    P.INK_QR: (),
+    P.INK_CONV: (4,),
+    P.INK_ATTN: (7,),
+    P.INK_MIXNORM: (3,),
+    P.INK_DPREP: (2,),
+    P.INK_RNN: (2,),
+    P.INK_CONV_STATE: (),
     P.BF16_ROUND: (0,),
     P.B12X_GLU: (2,),
     P.MOE_B12X_OUT: (4,),
@@ -188,6 +212,15 @@ WRITES[P.DG_ATTN] = (3, 10)
 WRITES[P.DG_SAMPLE] = ()
 WRITES[P.DG_SPLIT] = (2,)
 WRITES[P.DG_MOE] = (5, 6, 7, 8, 9, 10)      # (17, cidx, when given: wholly too, an array of the model)
+# Nemotron-Labs-Sigma's (models/sigma/gpu.py): k and v into the cache (an array of the model), silu(gate) up, the
+# attention over the cache (its out), the estimate of the clean latent (its out and the parts), a float32
+# linear's out (the output prior's logits). Without them
+# each layer's k, v, gate, up and product stayed apart: 0.5 GB of the card a program of 64 rows, 7 GB at 1024.
+WRITES[P.ENC_SCATTER] = ()
+WRITES[P.ENC_SILU_MUL] = (2,)
+WRITES[P.ENC_ATTN_KV] = (3,)
+WRITES[P.SG_MEAN] = (2, 3)
+WRITES[P.ENC_LINEAR] = (4,)                 # (y; the scratch of the clamped x is an array of the compiler's)
 
 # Nemotron's prompt groups (models/nemotron: kq.compile_nemotron_step, gpu.NmEmit; NemotronGPU._prog packs those of
 # more than 16 rows). The int8 planes and scales of x that a record makes for the products after it (QFUSE: the

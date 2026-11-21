@@ -1,164 +1,53 @@
-/* The program interpreter of reclank on a CUDA GPU.
- *
- * SPLIT_PLAN.md, phase 3. The CPU interpreter (gemma_run in bf16_linear.c)
- * runs the records of a program in one OpenMP region. This file runs the
- * same records on the GPU. The Python side (reclank/backends/cuda/runtime.py) copies the
- * weights and the buffers of the program to the GPU. It changes each host
- * address of the records to the device address of the same data.
- *
- * Each kernel gets the address of its record and of the environment in
- * device memory. The kernel reads its operands from the record, as gp_step
- * does on the CPU. Thus the arguments of each launch stay the same from one
- * step to the next. Only the environment changes: the position, and the
- * addresses of buffers that can move, such as the cache. The first run
- * records the launches in a CUDA graph. Each later run writes the
- * environment and starts the graph with one call.
- *
- * The scalar operations (codes 1 to 15) run on the host before the launches.
- * Each of them writes a new slot of the environment, so their order does not
- * depend on the kernels.
- *
- * The kernels do not give the bits of the CPU kernels, because they add the
- * values in a different order. scripts/check_gpu.py compares the two.
- *
- * The file covers the operations of a decode step of one token of the E4B
- * model, and of the 26B model without the experts. The output head is
- * rc_gpu_q6k_head, or rc_gpu_q4_head for a file that keeps the head in Q4_0. The
- * launch of any other operation gives an error.
- *
- * A step of the 26B keeps its experts on the CPU (SPLIT_PLAN.md, phase 4).
- * Three records of the program move the work to the CPU and back:
- *
- * - GP_TO_HOST copies the input of the experts to pinned host memory and
- *   records an event.
- * - GP_CPU_JOIN waits for that event and runs a CPU program (gemma_run of
- *   the CPU library) that computes the experts.
- * - GP_TO_DEV copies the output of the experts back to the GPU.
- *
- * The runner launches the kernels after a GP_TO_HOST before it runs the
- * GP_CPU_JOIN. Thus the GPU computes the dense feed-forward part while the
- * CPU computes the experts. The kernels between two such records are one
- * segment, and each segment has its own CUDA graph.
- */
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <math.h>
-#include <pthread.h>
-#include <sched.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <time.h>
+/* The state of runtime/head.cuh (its comments), and the registry of the device variables the host sets
+ * (RC_SYM, RC_TO_SYMBOL). In the runtime unit (runtime/rt.cu). */
+cudaStream_t gg_main_stream;
+int gg_device;
+int gg_epoch = 1;
+cudaStream_t gg_lane_stream;
+int gg_lane_ep;
+__thread cudaStream_t gg_tstream;
+__thread int gg_tstream_ep;
+char gg_error[256];
+const void *gg_where_prog;
+int gg_where_pc = -1, gg_where_op = -1, gg_where_s0 = -1, gg_where_s1 = -1;
+int gg_sync_chk = -1;
 
-/* The host clock, in s. */
-static double gg_clock(void)
+/* The copies of the device variables the host sets: a name and the host shadow of one unit's copy each
+ * (zeros before any static constructor: RC_SYM runs in the constructors of every unit). */
+#define RC_SYM_MAX 1024
+static const char *rc_sym_names[RC_SYM_MAX];
+static const void *rc_sym_ptrs[RC_SYM_MAX];
+static int rc_sym_n;
+
+int rc_sym_add(const char *name, const void *sym)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+    if (rc_sym_n < RC_SYM_MAX) {
+        rc_sym_names[rc_sym_n] = name;
+        rc_sym_ptrs[rc_sym_n] = sym;
+        rc_sym_n++;
+    }
+    return rc_sym_n;
 }
 
-/* GP_NARG, GP_MAGIC, gp_rec, and the codes GP_*: the table of
- * reclank/ir/opcodes.py. */
-#include "opcodes.h"
-#include "port.cuh"
-
-/* The stream of the programs: the calling thread's (gg_tstream: lane B of
- * docs/LANES_PLAN.md, rc_gpu_lane), else the model's. */
-static cudaStream_t gg_main_stream;
-/* The device of this copy of the library (rc_gpu_init): the threads it starts
- * select it first, as CUDA gives a new thread device 0 (the 3060 and the 1070
- * of a box both visible, the steps on the 3060: a copy worker on the 1070). */
-static int gg_device;
-/* The context's epoch (docs/GPU_SWAP_PLAN.md 3.6): rc_gpu_shutdown releases the context
- * (cudaDeviceReset) and adds 1. What a context holds (the streams, the events, the kernels'
- * attributes, the C side's buffers) is made again, lazily, where the epoch it was made in is not
- * this one; nothing of an old epoch is freed (the reset freed it). */
-static int gg_epoch = 1;
-/* lane B's stream (rc_gpu_lane, runtime/host_cpu.cu), and the epoch it was made in */
-static cudaStream_t gg_lane_stream;
-static int gg_lane_ep;
-static __thread cudaStream_t gg_tstream;
-static __thread int gg_tstream_ep;
-static char gg_error[256];
-
-/* The stream of the calling thread's programs: lane B's (made again in a new epoch) or the
- * model's (made again after rc_gpu_shutdown). */
-static inline cudaStream_t gg_stream_now(void)
+/* n bytes of src into every copy of the device variable name at off; the error of the last copy that
+ * failed, cudaErrorInvalidSymbol when no unit registered the name. */
+cudaError_t rc_sym_set(const char *name, const void *src, size_t n, size_t off, int async, cudaStream_t s)
 {
-    if (gg_tstream != NULL) {
-        if (gg_tstream_ep != gg_epoch) {
-            if (gg_lane_ep != gg_epoch) {
-                cudaStreamCreateWithFlags(&gg_lane_stream, cudaStreamNonBlocking);
-                gg_lane_ep = gg_epoch;
-            }
-            gg_tstream = gg_lane_stream;
-            gg_tstream_ep = gg_epoch;
+    cudaError_t err = cudaErrorInvalidSymbol;
+    int seen = 0;
+    for (int i = 0; i < rc_sym_n; ++i) {
+        if (strcmp(rc_sym_names[i], name) != 0) {
+            continue;
         }
-        return gg_tstream;
+        if (!seen) {
+            err = cudaSuccess;
+            seen = 1;
+        }
+        cudaError_t e = async ? cudaMemcpyToSymbolAsync(rc_sym_ptrs[i], src, n, off, cudaMemcpyHostToDevice, s)
+                              : cudaMemcpyToSymbol(rc_sym_ptrs[i], src, n, off, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            err = e;
+        }
     }
-    if (gg_main_stream == NULL) {
-        cudaSetDevice(gg_device);
-        cudaStreamCreateWithFlags(&gg_main_stream, cudaStreamNonBlocking);
-    }
-    return gg_main_stream;
+    return err;
 }
-#define gg_stream gg_stream_now()
-
-#define CK(x)                                                                   \
-    do {                                                                        \
-        cudaError_t err_ = (x);                                                 \
-        if (err_ != cudaSuccess) {                                              \
-            snprintf(gg_error, sizeof(gg_error), "%s: %s", #x,                  \
-                     cudaGetErrorString(err_));                                 \
-            return -1;                                                          \
-        }                                                                       \
-    } while (0)
-
-/* Where a run is (rc_gpu_where): the program, and the record (and its
- * operation) that the host queued last, in the segment [s0, s1) of its
- * launches. The kernels run after the host queues them, so a kernel that
- * fails shows its error at a later record: the record at fault is at or
- * before this one (since the last wait). RECLANK_GPU_SYNC_CHECK=1: no
- * graphs, and a wait after each record, so that an error names the record
- * that made it (slow: for a replay of a crash). */
-static const void *gg_where_prog;
-static int gg_where_pc = -1, gg_where_op = -1, gg_where_s0 = -1, gg_where_s1 = -1;
-static int gg_sync_chk = -1;
-
-static int gg_sync_check(void)
-{
-    if (gg_sync_chk < 0) {
-        const char *v = getenv("RECLANK_GPU_SYNC_CHECK");
-        gg_sync_chk = v != NULL && *v != 0 && strcmp(v, "0") != 0;
-    }
-    return gg_sync_chk;
-}
-
-static void gg_at(const void *prog, int pc, int op, int s0, int s1)
-{
-    gg_where_prog = prog;
-    gg_where_pc = pc;
-    gg_where_op = op;
-    gg_where_s0 = s0;
-    gg_where_s1 = s1;
-}
-
-/* RECLANK_GPU_SYNC_CHECK: wait for the record pc; its error names it. */
-#define GG_SYNC_AT(pc, op)                                                      \
-    do {                                                                        \
-        if (gg_sync_check()) {                                                  \
-            cudaError_t err_ = cudaStreamSynchronize(gg_stream);                \
-            if (err_ == cudaSuccess) {                                          \
-                err_ = cudaGetLastError();                                      \
-            }                                                                   \
-            if (err_ != cudaSuccess) {                                          \
-                snprintf(gg_error, sizeof(gg_error),                            \
-                         "record %d (operation %d), RECLANK_GPU_SYNC_CHECK: %s", \
-                         (pc), (op), cudaGetErrorString(err_));                 \
-                return -1;                                                      \
-            }                                                                   \
-        }                                                                       \
-    } while (0)

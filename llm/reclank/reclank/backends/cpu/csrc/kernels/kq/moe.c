@@ -236,6 +236,9 @@ static void kq_moe_body(const int8_t *hq, const float *hs, const float *hm, cons
                         const int64_t *mats1, const int32_t *slot1, const int32_t *slot0)
 {
     int gelu = act_flags & 1, exact = (act_flags & 2) && hf != NULL;
+    /* bit 9 (Hy4, GLM-5.3 on these experts): the SwiGLU clamped, silu(min(g, 10)) clamp(u, -10, 10), as
+     * moe_part.c flag 512 and the GPU's hot experts (rc_gpu_set_moe_clamp) */
+    const int clamp = (act_flags & 512) != 0;
     /* bit 4 with exact: the float rows and the GELU rounded to int16 in each
      * 32 values (the scale max / 32767), then the float products: the values
      * of int16 activations (a test of their precision against int8) */
@@ -290,7 +293,7 @@ static void kq_moe_body(const int8_t *hq, const float *hs, const float *hm, cons
             }
         }
         kq_moe_small_body(ids, val, t, k, experts, mats, shared_logit, hidden, inner, scratch,
-                          out, gelu, hf, mats1, slot1, slot0, x2s, (act_flags & 64) != 0);
+                          out, gelu | (clamp ? 2 : 0), hf, mats1, slot1, slot0, x2s, (act_flags & 64) != 0);
         return;
     }
     /* mats1 (or null): a copy of the experts in the memory of NUMA node 1
@@ -607,6 +610,10 @@ static void kq_moe_body(const int8_t *hq, const float *hs, const float *hm, cons
                 float v = a[i];
                 a[i] = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v))) *
                        a[inner + i];
+            }
+        } else if (clamp) {
+            for (int i = 0; i < inner; ++i) {
+                a[i] = ma_silu(fminf(a[i], 10.f)) * fminf(fmaxf(a[inner + i], -10.f), 10.f);
             }
         } else {
             for (int i = 0; i < inner; ++i) {

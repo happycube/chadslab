@@ -104,11 +104,19 @@ def lib():
         return _lib
     if _error is not None:
         raise RuntimeError(_error)
+    # The device code of every unit (build.py: 50 modules) loaded with the context, not at the first
+    # launch of a kernel of each module: lazily, the server path's first steps loaded modules inside the
+    # timed decode (Qwen3.6 decode 8% slower than the one module's library; eager: the same, 0.08 s more
+    # at the start). Before the first CUDA call of the process; a value set outside stays.
+    os.environ.setdefault("CUDA_MODULE_LOADING", "EAGER")
     try:
         from reclank.backends.cuda import build as _cuda_build
         from reclank.backends.cuda.devices import prebuild
         prebuild()      # (the expert devices' libraries, beside this build)
-        L = ctypes.CDLL(str(_cuda_build.build()))
+        path = _cuda_build.build()
+        L = ctypes.CDLL(str(path))
+        from reclank.ir.opcodes import check_lib
+        check_lib(L, "rc_gpu_table_version", str(path))
     except Exception as exc:  # no nvcc, or the build failed
         _error = "the GPU library is not available: %s" % exc
         raise RuntimeError(_error) from exc
@@ -152,6 +160,8 @@ def lib():
     L.rc_gpu_argmax_rows.argtypes = [vp, i, i, vp]
     L.rc_gpu_embed_q4.argtypes = [vp, vp, vp, i, ctypes.c_float]
     L.rc_gpu_embed_q4_rows.argtypes = [vp, vp, vp, i, i, ctypes.c_float]
+    L.rc_gpu_embed_bf12_rows.argtypes = [vp, vp, vp, i, i, ctypes.c_float]
+    L.rc_gpu_bf12_head.argtypes = [vp, vp, vp, i, i, ctypes.c_float, i]
     L.rc_gpu_set_cpu_runner.argtypes = [vp]
     L.rc_gpu_set_cpu_after.argtypes = [vp]
     L.rc_gpu_host_register_rw.argtypes = [vp, ctypes.c_size_t]
@@ -159,6 +169,8 @@ def lib():
     L.rc_gpu_set_moe_rot.restype = None
     L.rc_gpu_set_moe_clamp.argtypes = [ctypes.c_int]
     L.rc_gpu_set_moe_clamp.restype = None
+    L.rc_gpu_set_moe_inkling.argtypes = [ctypes.c_int]
+    L.rc_gpu_set_moe_inkling.restype = None
     L.rc_gpu_set_moe_contract.argtypes = [ctypes.c_int]
     L.rc_gpu_set_moe_contract.restype = None
     L.rc_gpu_set_kv_e4m3.argtypes = [ctypes.c_int]
@@ -252,9 +264,10 @@ def _place_threads(L):
     """The CPUs around the teams of gemma_run_task (gg_cpu_roles): the
     thread that loads the library (the thread of the model: serve_qwen4's
     model thread, else the main thread) alone on the first CPU of the GPU's
-    node (RECLANK_MAIN_CPU; -1: no pin), the copy workers on its last; the
-    teams leave both out (RECLANK_RESERVED_CPUS), so the master of the teams
-    (the GPU runner, 84-91% of a CPU in a decode) takes a CPU of its own too.
+    node (RECLANK_MAIN_CPU; -1: no pin; the next one when the first is the
+    system's, RECLANK_OS_CPU), the copy workers on its last; the teams leave
+    them out (RECLANK_RESERVED_CPUS), and the master of the teams (the GPU
+    runner, the same thread: 84-91% of a CPU in a decode) stays on its CPU.
     OMP_PROC_BIND close had put the model thread and the runner on CPU 0
     together (67% + 34% of a decode)."""
     if not hasattr(L, "rc_gpu_cpu_roles"):
@@ -272,8 +285,28 @@ def _place_threads(L):
             os.environ.setdefault("RECLANK_MAIN_CPU", str(helpers[0]))
             os.environ.setdefault("RECLANK_GPU_COPY_CPU", str(helpers[1]))
             copy_cpu = ctypes.c_int(int(os.environ["RECLANK_GPU_COPY_CPU"]))
+    # RECLANK_OS_CPU (0; -1: none): the CPU the system's own work lands on (kernel threads, timers: the
+    # runner there took 23-32 preemptions a second against 4 on CPU 1, a step 31 -> 37 ms). It stays out
+    # of the teams, and the runner (the GPU's communication: its signals, the CPU's tasks' flags) takes the
+    # next CPU of the GPU's node in its place.
+    os_cpu = int(os.environ.get("RECLANK_OS_CPU", "0"))
+    from reclank.runtime import moe_parts
+    allowed = moe_parts.allowed()       # (the taskset: this thread may be bound to one CPU already)
+    if os_cpu not in allowed:
+        os_cpu = -1
+    if os_cpu >= 0 and "RECLANK_MAIN_CPU" not in os.environ and main_cpu.value == os_cpu:
+        from reclank.runtime import numa
+        nodes = numa.node_of_cpu()
+        cands = sorted(c for c in allowed if nodes.get(c) == nodes.get(os_cpu) and c not in (os_cpu, copy_cpu.value))
+        if len(cands) >= 2:
+            main_cpu = ctypes.c_int(cands[0])
     m = int(os.environ.get("RECLANK_MAIN_CPU", main_cpu.value))
+    if m >= 0:
+        # (the CPU library's team plan keeps the runner, thread 0 of the teams, here: run.c gp_team_plan)
+        os.environ.setdefault("RECLANK_MAIN_CPU", str(m))
     rsv = [c for c in (m, copy_cpu.value) if c >= 0]
+    if os_cpu >= 0 and os_cpu not in rsv:
+        rsv.append(os_cpu)
     if rsv:
         os.environ.setdefault("RECLANK_RESERVED_CPUS", ",".join(str(c) for c in rsv))
     if m >= 0:
@@ -593,7 +626,7 @@ class GPUProgram:
     """A Program on the GPU: its records with device addresses, its data, and
     the device buffers of its parameters."""
 
-    def __init__(self, prog, graph=True, mirror=None, tc=True, i8=False, atc=False, x1=False):
+    def __init__(self, prog, graph=True, mirror=None, tc=True, i8=False, atc=False, x1=False, sk=False):
         """mirror is the Mirror of an earlier program of the same model. The
         programs then share the device copies of the weights. tc False keeps
         float32 products for the large groups of this program, in place of
@@ -603,7 +636,9 @@ class GPUProgram:
         experts of a prompt. atc True runs the
         attention of the large groups on the tensor cores also with tc False. x1
         True: x as one bfloat16 plane in the BF12 products of the large groups (8
-        bits of x, about 1.5 times as fast; a precision change by choice)."""
+        bits of x, about 1.5 times as fast; a precision change by choice). sk True: the bfloat16 rows'
+        products of few tokens (up to 128) in parts of the columns, added in order (gg_gemm_bf16_sk: more
+        blocks; another order of the sums)."""
         self.run_blocks = None    # the model's blocks for each run (GpuMem.lock)
         self.fence = 0
         self.prog = prog
@@ -626,7 +661,8 @@ class GPUProgram:
                 if d is not None:
                     code[i]["v"][k] = d
         self.handle = lib().rc_gpu_load(buf.ctypes.data, (1 if graph else 0) | (0 if tc else 2) | (4 if i8 else 0) |
-                                  (8 if atc else 0) | (16 if i8 == 2 else 0) | (32 if x1 else 0))
+                                  (8 if atc else 0) | (16 if i8 == 2 else 0) | (32 if x1 else 0) |
+                                  (64 if sk else 0))
         if self.handle:
             _LIVE.add(self)
             _HANDLES.add(self.handle)

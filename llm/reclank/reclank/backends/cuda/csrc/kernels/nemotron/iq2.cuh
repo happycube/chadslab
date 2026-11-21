@@ -1,3 +1,4 @@
+#pragma once
 /* ---------- IQ2_XXS on the GPU (the experts of Nemotron 3.5 Bolt) ----------
  * Ported from ggml (ggml/src/ggml-common.h, ggml/src/ggml-quants.c: IQ2_XXS; MIT License;
  * Copyright (c) 2023-2026 The ggml authors). See THIRD_PARTY_NOTICES.md.
@@ -11,7 +12,7 @@
 
 #define KQ_IQ2_XXS 16
 
-__device__ const uint64_t nm_iq2_grid[256] = IQ2XXS_GRID;
+static __device__ const uint64_t nm_iq2_grid[256] = IQ2XXS_GRID;
 
 /* the sum of the 8 values of lane `lane` of the block blk times x (the 256 values of the block) */
 __device__ __forceinline__ float nm_iq2_lane(const uint8_t *blk, const float *x, int lane)
@@ -125,7 +126,7 @@ __device__ __forceinline__ float nm_wsum(float *v, int lane)
 }
 
 /* The signs of a grid index as 8 bytes, 0xff where the value is negative (IQ2XXS_SIGNS64). */
-__device__ const uint64_t nm_iq2_signs64[128] = IQ2XXS_SIGNS64;
+static __device__ const uint64_t nm_iq2_signs64[128] = IQ2XXS_SIGNS64;
 
 /* The grid bytes g (8, 25 or 43) with their signs m (0xff: negative) as int8x4: (g ^ m) - m a
  * byte, as (g ^ m) + (m & 0x01010101) on the word (255 - g + 1 < 256: no carry to the next byte;

@@ -170,7 +170,7 @@ static int gg_launch_seg(gg_prog *g, const gg_seg *sg, int tasks)
         }
         GG_SYNC_AT(pc, r->op);
     }
-    return 0;
+    return gg_br_close();
 }
 
 /* Run the GP_CPU_TASK records from *from to to, in order (the graphs of
@@ -630,6 +630,9 @@ static int gg_capture_link(gg_prog *g, const gg_link *lk, cudaGraph_t *out)
     if (rc == 0 && gg_skip != NULL) {
         rc = 1;
     }
+    if (gg_br_close() != 0) {
+        rc = -1;
+    }
     if (rc == 0) {
         k_tail_next<<<1, 256, 0, gg_stream>>>(g->dlink, g->dst, g->dcode, g->dbody, g->dbodyx, g->herr_d);
     }
@@ -702,7 +705,9 @@ static int gg_capture_chain(gg_prog *g, gg_seg *sg)
         }
     }
     for (int k = nb0; k < g->n_body && rc == 0; ++k) {
-        cudaError_t e = cudaGraphInstantiateWithFlags(&g->body[k], g->bodyg[k], cudaGraphInstantiateFlagDeviceLaunch);
+        /* (the nodes' priorities: a branch's, gg_br_s) */
+        cudaError_t e = cudaGraphInstantiateWithFlags(&g->body[k], g->bodyg[k], cudaGraphInstantiateFlagDeviceLaunch |
+                                                      cudaGraphInstantiateFlagUseNodePriority);
         if (e == cudaSuccess) {
             e = cudaGraphUpload(g->body[k], gg_stream);
         }
@@ -785,7 +790,7 @@ static int gg_capture(gg_prog *g, gg_seg *sg)
     if (gg_pdl_on()) {
         CK(gg_pdl_edges(graph));
     }
-    CK(cudaGraphInstantiate(&sg->exec, graph, 0));
+    CK(cudaGraphInstantiateWithFlags(&sg->exec, graph, cudaGraphInstantiateFlagUseNodePriority));
     CK(cudaGraphDestroy(graph));
     return 0;
 }

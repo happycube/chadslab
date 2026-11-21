@@ -1,3 +1,4 @@
+#pragma once
 /* ---------- the parts and rows of k_pr_mv (pr.cu) ----------
  * pr_mv_part decodes part p of a row of any of the types of Qwen3.8-27B's records (pr_fmt.cuh's, Q4_K, Q5_K,
  * Q6_K, Q8_R, float32) to 8 words of int8 values and its scales; pr_rows sums a row with NT tokens. A header

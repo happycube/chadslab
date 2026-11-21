@@ -1,57 +1,8 @@
-/* ---------- bfloat16 products of large groups on the tensor cores ----------
- * RECLANK_DENSE=bf16 (Qwen3.8 with its dense matrices as they are): the
- * products of a prompt group ran in k_kq_gemm (float32, no tensor cores):
- * 4.6 s of 20 s for 8192 tokens. Here x goes to bfloat16 (k_to_bf16, round
- * to nearest even; bfloat16 has the range of float32, so no clamp), and
- * mma.sync m16n8k16 bf16 with float32 sums takes the bfloat16 rows of w as
- * they are. The tile is that of k_enc_gemm_tc: 128 tokens by 128 rows, 8
- * warps, steps of BHK columns in two buffers.
- *
- * out[(orow0 + m) * ldo + n] = sum_c x[(xrow0 + m) * ldx + c] w[n * cols + c]
- * for m < t, n < rows; xrow0 and orow0 (or null: 0) are read on the device
- * (the rows of the shared expert in the pairs of a group MoE). */
-__device__ __forceinline__ void mma16816_bf16(float *c, const uint32_t *a, const uint32_t *b)
-{
-#if RC_SM80
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#else
-    __trap();
-#endif
-}
-
-/* four 8 x 8 matrices of 16-bit values of shared memory (ldmatrix x4): lane l
- * gives the address of row l % 8 of matrix l / 8; thread (g, c) gets the
- * values (2c, 2c + 1) of row g of each, as four 32-bit loads of the same
- * places would (the same registers, so the same products) */
-__device__ __forceinline__ void ldsm_x4(uint32_t *d, const void *p)
-{
-#if RC_SM80
-    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-                 : "r"(a));
-#else
-    __trap();
-#endif
-}
-
-/* rows of n values from x (row stride ldx, from row xrow0 or its device
- * value) to bfloat16 rows of n values in y */
-__device__ __forceinline__ uint16_t f2bf_rn(float v)
-{
-    uint32_t u = __float_as_uint(v);
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-
+#include "rc_all.cuh"
 /* ylo (or null): the rest, x - hi, as bfloat16 too: hi + lo keeps about 16
  * bits of x (the X2 form of k_gemm_bf16_tc). */
 __global__ void k_to_bf16(const float *x, size_t ldx, const int *xrow0, uint16_t *y, int rows, int n,
-                          uint16_t *ylo = NULL)
+                          uint16_t *ylo)
 {
     PDL_START();
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -68,63 +19,14 @@ __global__ void k_to_bf16(const float *x, size_t ldx, const int *xrow0, uint16_t
     }
 }
 
-/* X2: x = hi + lo, two bfloat16 planes (xlo: lo), two products for each
- * fragment of w, in the same float32 sums: the bits of x of a float32
- * product but for about 16 of them (in place of 8). */
-#define BF_SMEM(X2) ((size_t)2 * ((1 + (X2)) * T2M + T2N) * (BHK + 8) * 2)
-/* W12: w holds KQ_BF12 rows (backends/cpu/csrc/kernels/kq; KQ_BF12 below): a step of BHK
- * = 32 columns is one group of each row. The step copies the bytes of the
- * group as they are (the sign and mantissa bytes, 32 a row; the gap nibbles,
- * 16; the word of the group exponent) into shared memory in place of bs, and
- * each thread makes the bfloat16 bits of its fragments of w from them
- * (bf12_frag): no copy of w in bfloat16, the bits of k_bf12_to_bf16. */
-#define BF12_LO 48          /* bytes of a row of the lo bytes in shared memory (32 + 16: no bank conflict) */
-/* Two values in the two 16-bit lanes of a word: the bytes b of lo and the
- * gaps of hi (>> sh) spread to the lanes, the exponent E - gap from E + 256
- * (no borrow out of a lane), and the zero code (gap 15, b 0x80) by
- * __vcmpeq2. */
-__device__ __forceinline__ uint32_t bf12_frag(uint32_t lo, uint32_t hi, int sh, uint32_t E2)
-{
-    uint32_t b = __byte_perm(lo, 0, 0x4140);
-    uint32_t gap = (__byte_perm(hi, 0, 0x4140) >> sh) & 0x000f000fu;
-    uint32_t ex = (E2 - gap) & 0x00ff00ffu;
-    uint32_t v = (b & 0x00800080u) << 8 | ex << 7 | (b & 0x007f007fu);
-    return v & ~__vcmpeq2(b | gap << 8, 0x0f800f80u);
-}
-
-/* NF: blockIdx.x is the tile of rows of w (else of tokens), so the blocks that
- * read the same tokens run together and x comes from DRAM one time: for many
- * more tokens than rows (MuQ's convs, 32000 x 4608 into 512: 8.45 -> 7.28 ms;
- * the bits are the same). */
-/* GX: the rows of x are gathered (ENC_GATHER_MM, an im2col without its
- * copy): row m of x is gnb blocks of cols / gnb values, block j row gidx[m gnb
- * + j] of the bfloat16 rows x (and xlo) of cols / gnb values, or zeros where it
- * is < 0; cols / gnb a multiple of BHK, so a step reads one block. */
-/* F16: x and w are float16 values (mma16816 in place of mma16816_bf16: the
- * checkpoint's own float16 matrices of ENC_LINEAR wbf 2), each product from
- * zero; the rest as is. */
-template <int F16>
-__device__ __forceinline__ void mma_x(float *c, const uint32_t *a, const uint32_t *b)
-{
-    if (F16) {
-        /* from zero, then added rounded to nearest: the tensor cores truncate as
-         * they add into c, a bias of about -1e-7 a product (Whisper's fc2) */
-        float z[4] = {0.f, 0.f, 0.f, 0.f};
-        mma16816(z, a, b);
-        c[0] += z[0];
-        c[1] += z[1];
-        c[2] += z[2];
-        c[3] += z[3];
-    } else {
-        mma16816_bf16(c, a, b);
-    }
-}
-
-template <int X2, int W12 = 0, int NF = 0, int GX = 0, int F16 = 0>
+/* SK: split K. Block z of gridDim.z takes the steps [z kper, (z + 1) kper) of the columns and writes its
+ * sums to out + z t ldo (a part of the scratch skp, no orow0); k_sk_sum adds the parts in the order of
+ * z (gg_gemm_bf16_sk). */
+template <int X2, int W12, int NF, int GX, int F16, int SK>
 __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const uint16_t *x, const uint16_t *w, float *out,
                                                       size_t ldo, const int *orow0, int t, int rows,
-                                                      int cols, const uint16_t *xlo, const int *gidx = NULL,
-                                                      int gnb = 1, const float *xinv = NULL)
+                                                      int cols, const uint16_t *xlo, const int *gidx,
+                                                      int gnb, const float *xinv)
 {
     PDL_START();
     extern __shared__ __align__(16) uint16_t bfsm[];
@@ -219,9 +121,18 @@ __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const uint16_t *x, const u
         }
         cp_async_commit();
     };
-    load(0, 0);
-    for (int st = 0; st < steps; ++st) {
-        int b = st & 1;
+    /* SK: this block's steps [st0, steps) */
+    int st0 = 0;
+    if (SK) {
+        const int kper = (steps + gridDim.z - 1) / gridDim.z;
+        st0 = blockIdx.z * kper;
+        steps = min(steps, st0 + kper);
+        out += (size_t)blockIdx.z * t * ldo;
+        orow0 = NULL;
+    }
+    load(st0, 0);
+    for (int st = st0; st < steps; ++st) {
+        int b = (st - st0) & 1;
         if (st + 1 < steps) {
             load(st + 1, b ^ 1);
             cp_async_wait1();
@@ -273,6 +184,11 @@ __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const uint16_t *x, const u
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 int r0 = wm + i * 16;
+                if (m0 + r0 >= t) {
+                    /* rows of the tile past the tokens (their sums are not written): no products. A
+                     * group of 64 tokens did twice the products it needs (the same bits) */
+                    continue;
+                }
                 uint32_t a[4];
                 /* matrices (rows 0-7, k 0-7), (8-15, 0-7), (0-7, 8-15), (8-15, 8-15) of the tile */
                 ldsm_x4(a, &as_[b][r0 + (lane & 15)][kk + ((lane >> 4) << 3)]);
@@ -341,7 +257,7 @@ __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const uint16_t *x, const u
 /* RECLANK_GPU_BF16_TC: 1 (the default) x as two bfloat16 planes (about 16
  * bits); 8: one plane (8 bits of x, about 1.8 times as fast); 0: float32
  * products (k_kq_gemm). */
-static int bf16_tc_on(void)
+int bf16_tc_on(void)
 {
     static int on = -1;
     if (on < 0) {
@@ -357,9 +273,9 @@ static int bf16_tc_on(void)
  * k_gemm_bf16_tc. */
 /* x1: x is bfloat16 values already (the low plane would be zeros: one product a fragment, the same sums);
  * xready: xb holds its bfloat16 rows already (an earlier call on the same x: no k_to_bf16) */
-static void gg_gemm_bf16(const float *x, size_t ldx, const int *xrow0, const uint16_t *w, float *out,
+void gg_gemm_bf16(const float *x, size_t ldx, const int *xrow0, const uint16_t *w, float *out,
                          size_t ldo, const int *orow0, int t, int rows, int cols, uint16_t *xb,
-                         cudaStream_t s, int w12 = 0, int x1 = 0, int xready = 0)
+                         cudaStream_t s, int w12, int x1, int xready)
 {
     static int attr = 0;
     if (attr != gg_epoch) {
@@ -390,6 +306,342 @@ static void gg_gemm_bf16(const float *x, size_t ldx, const int *xrow0, const uin
         k_gemm_bf16_tc<1><<<grid, 256, BF_SMEM(1), s>>>(xb, w, out, ldo, orow0, t, rows, cols, xl);
     } else {
         k_gemm_bf16_tc<0><<<grid, 256, BF_SMEM(0), s>>>(xb, w, out, ldo, orow0, t, rows, cols, NULL);
+    }
+}
+int bf16_sk_plan(int t, int rows, int cols, int *kper)
+{
+    const int sms = gg_caps.sm_count > 0 ? gg_caps.sm_count : 16;
+    const int steps = (cols + BHK - 1) / BHK;
+    *kper = steps * BHK;
+    if (t > BF_SK_TMAX || t <= 0) {
+        return 1;
+    }
+    int s, least;
+    if (t <= BS_TMAX && cols % 32 == 0) {
+        const int nb = (rows + 63) / 64;
+        s = (4 * sms + nb - 1) / nb;
+        least = BS_U;
+    } else if (cols % 32 == 0) {
+        /* 65 to 128 tokens: k_gemm_bf16_tc's tiles (one of tokens by 128 rows of w, one block an SM). The
+         * parts s that take the least time, (the waves of tiles s blocks) (the steps of a part + C): the
+         * rule of 2 blocks an SM left last waves a third full (q: 192 blocks on 82 SMs) and parts of 8
+         * steps (k, v). A guided pass of 64-token blocks (128 rows): its products 90 -> 83 ms on a 3090.
+         * RECLANK_BS_C (default 4) and RECLANK_BS_LEAST (default 4 steps a part) */
+        static int cst = -1, lst = -1;
+        if (cst < 0) {
+            const char *v = getenv("RECLANK_BS_C"), *u = getenv("RECLANK_BS_LEAST");
+            cst = v != NULL ? max(0, atoi(v)) : 4;
+            lst = u != NULL ? max(1, atoi(u)) : 4;
+        }
+        const int tiles = (rows + T2N - 1) / T2N;
+        long best = -1;
+        s = 1;
+        for (int q = 1; q <= max(1, steps / lst); ++q) {
+            const long waves = ((long)tiles * q + sms - 1) / sms, per = (steps + q - 1) / q;
+            const long cost = waves * (per + cst);
+            if (best < 0 || cost < best) {
+                best = cost;
+                s = q;
+            }
+        }
+        least = 1;
+    } else {
+        const int tiles = ((t + T2M - 1) / T2M) * ((rows + T2N - 1) / T2N);
+        s = (2 * sms + tiles - 1) / tiles;
+        least = 8;
+    }
+    s = max(1, min(s, steps / least));
+    const int per = (steps + s - 1) / s;
+    *kper = per * BHK;
+    return (steps + per - 1) / per;
+}
+
+int bf16_sk_splits(int t, int rows, int cols)
+{
+    int kper;
+    return bf16_sk_plan(t, rows, cols, &kper);
+}
+
+template <int X2>
+__global__ void __launch_bounds__(256) k_bf16_skinny(const uint16_t *xh, const uint16_t *xl, const uint16_t *w,
+                                                     float *out, size_t ldo, int t, int rows, int cols, int kper)
+{
+    PDL_START();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+    const int n0 = (blockIdx.x * 8 + warp) * 8;
+    if (n0 >= rows) {
+        return;
+    }
+    const int kb = blockIdx.y * kper, ke = min(cols, kb + kper);
+    out += (size_t)blockIdx.y * t * ldo;
+    const int mt = (t + 15) / 16;
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+    }
+    const uint16_t *wr = w + (size_t)min(n0 + g, rows - 1) * cols + 8 * c;
+    size_t xo[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        xo[i][0] = (size_t)min(16 * i + g, t - 1) * cols + 8 * c;
+        xo[i][1] = (size_t)min(16 * i + g + 8, t - 1) * cols + 8 * c;
+    }
+    for (int k = kb; k < ke; k += BS_U * 32) {
+        uint4 wv[BS_U];
+        #pragma unroll
+        for (int u = 0; u < BS_U; ++u) {
+            wv[u] = k + 32 * u < ke ? __ldg((const uint4 *)(wr + k + 32 * u)) : make_uint4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int u = 0; u < BS_U; ++u) {
+            const int kk = k + 32 * u;
+            if (kk >= ke) {
+                break;
+            }
+            const uint32_t b0[2] = {wv[u].x, wv[u].y}, b1[2] = {wv[u].z, wv[u].w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i >= mt) {
+                    break;
+                }
+                #pragma unroll
+                for (int pl = 0; pl < 1 + X2; ++pl) {
+                    const uint16_t *xp = pl ? xl : xh;
+                    const uint4 r0 = __ldg((const uint4 *)(xp + xo[i][0] + kk));
+                    const uint4 r1 = __ldg((const uint4 *)(xp + xo[i][1] + kk));
+                    const uint32_t a0[4] = {r0.x, r1.x, r0.y, r1.y}, a1[4] = {r0.z, r1.z, r0.w, r1.w};
+                    mma16816_bf16(acc[i], a0, b0);
+                    mma16816_bf16(acc[i], a1, b1);
+                }
+            }
+        }
+    }
+    const int n = n0 + 2 * c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = 16 * i + g;
+        if (i < mt && m < t) {
+            if (n < rows) out[(size_t)m * ldo + n] = acc[i][0];
+            if (n + 1 < rows) out[(size_t)m * ldo + n + 1] = acc[i][1];
+        }
+        if (i < mt && m + 8 < t) {
+            if (n < rows) out[(size_t)(m + 8) * ldo + n] = acc[i][2];
+            if (n + 1 < rows) out[(size_t)(m + 8) * ldo + n + 1] = acc[i][3];
+        }
+    }
+}
+
+/* out (stride ldo, from row orow0) = the sum of the S parts (t x rows each, in skp), in the order of
+ * the parts */
+__global__ void k_sk_sum(const float *skp, int S, float *out, size_t ldo, const int *orow0, int t, int rows)
+{
+    PDL_START();
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)t * rows) {
+        return;
+    }
+    size_t m = i / rows, n = i % rows;
+    float a = skp[i];
+    for (int z = 1; z < S; ++z) {
+        a += skp[(size_t)z * t * rows + i];
+    }
+    size_t o0 = orow0 != NULL ? (size_t)*orow0 : 0;
+    out[(o0 + m) * ldo + n] = a;
+}
+
+/* gg_gemm_bf16 (bfloat16 rows) in the parts of bf16_sk_plan (skp: S t rows floats; one part of at most
+ * BS_TMAX tokens: no skp); x as two
+ * bfloat16 planes, or one with x1 (the program's x1: half the products) */
+void gg_gemm_bf16_sk(const float *x, size_t ldx, const int *xrow0, const uint16_t *w, float *out,
+                            size_t ldo, const int *orow0, int t, int rows, int cols, uint16_t *xb, float *skp,
+                            int S, cudaStream_t s, int x1)
+{
+    static int attr = 0;
+    if (attr != gg_epoch) {
+        cudaFuncSetAttribute(k_gemm_bf16_tc<1, 0, 0, 0, 0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int)BF_SMEM(1));
+        cudaFuncSetAttribute(k_gemm_bf16_tc<0, 0, 0, 0, 0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int)BF_SMEM(0));
+        attr = gg_epoch;
+    }
+    int kper;
+    S = bf16_sk_plan(t, rows, cols, &kper);
+    uint16_t *xl = x1 ? NULL : xb + (size_t)t * cols;
+    k_to_bf16<<<(unsigned)(((int64_t)t * cols + 255) / 256), 256, 0, s>>>(x, ldx, xrow0, xb, t, cols, xl);
+    if (t <= BS_TMAX && cols % 32 == 0) {
+        /* (one part: straight into out; orow0 is NULL here) */
+        dim3 grid((unsigned)((rows + 63) / 64), (unsigned)S);
+        float *dst = S > 1 ? skp : out;
+        const size_t ld = S > 1 ? (size_t)rows : ldo;
+        if (x1) {
+            k_bf16_skinny<0><<<grid, 256, 0, s>>>(xb, NULL, w, dst, ld, t, rows, cols, kper);
+        } else {
+            k_bf16_skinny<1><<<grid, 256, 0, s>>>(xb, xl, w, dst, ld, t, rows, cols, kper);
+        }
+        if (S == 1) {
+            return;
+        }
+    } else {
+        /* (one part: straight into out) */
+        dim3 grid((unsigned)((t + T2M - 1) / T2M), (unsigned)((rows + T2N - 1) / T2N), (unsigned)S);
+        float *dst = S > 1 ? skp : out;
+        const size_t ld = S > 1 ? (size_t)rows : ldo;
+        if (x1) {
+            k_gemm_bf16_tc<0, 0, 0, 0, 0, 1><<<grid, 256, BF_SMEM(0), s>>>(xb, w, dst, ld, NULL, t, rows, cols, NULL);
+        } else {
+            k_gemm_bf16_tc<1, 0, 0, 0, 0, 1><<<grid, 256, BF_SMEM(1), s>>>(xb, w, dst, ld, NULL, t, rows, cols, xl);
+        }
+        if (S == 1) {
+            return;
+        }
+    }
+    k_sk_sum<<<(unsigned)(((int64_t)t * rows + 255) / 256), 256, 0, s>>>(skp, S, out, ldo, orow0, t, rows);
+}
+
+/* k_to_bf16 with the columns of each 128 in the order of k_bf12_skinny: column 32 c + 8 u + j at
+ * 32 u + 8 c + j (n a multiple of 128) */
+__global__ void k_to_bf16_p128(const float *x, size_t ldx, uint16_t *y, int rows, int n, uint16_t *ylo)
+{
+    PDL_START();
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)rows * n) {
+        return;
+    }
+    size_t m = i / n, c = i % n;
+    float v = x[m * ldx + c];
+    const int r = (int)(c & 127);
+    const size_t o = m * n + (c - r) + 32 * ((r >> 3) & 3) + 8 * (r >> 5) + (r & 7);
+    uint16_t h = f2bf_rn(v);
+    y[o] = h;
+    if (ylo != NULL) {
+        ylo[o] = f2bf_rn(v - __uint_as_float((uint32_t)h << 16));
+    }
+}
+
+/* k_bf16_skinny of KQ_BF12 rows, a group a lane: an iteration takes 128 columns (4 groups), lane (g, c)
+ * group c of row n0 + g whole (its 32 lo bytes, 16 gap bytes, exponent: three 16-byte loads), and its step u
+ * the columns 32 c + 8 u .. + 7 of x and w (a permutation of the columns of the mma, the same for x and w;
+ * x so permuted in memory by k_to_bf16_p128, so the four lanes of a row read 64 bytes in a row). kper and cols
+ * multiples of 128. */
+template <int X2>
+__global__ void __launch_bounds__(256) k_bf12_skinny(const uint16_t *xh, const uint16_t *xl, const uint8_t *w,
+                                                     float *out, size_t ldo, int t, int rows, int cols, int kper)
+{
+    PDL_START();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+    const int n0 = (blockIdx.x * 8 + warp) * 8;
+    if (n0 >= rows) {
+        return;
+    }
+    const int kb = blockIdx.y * kper, ke = min(cols, kb + kper);
+    out += (size_t)blockIdx.y * t * ldo;
+    const int mt = (t + 15) / 16;
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+    }
+    const uint8_t *wr = w + (size_t)min(n0 + g, rows - 1) * (cols + cols / 2 + cols / 32);
+    size_t xo[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        xo[i][0] = (size_t)min(16 * i + g, t - 1) * cols + 8 * c;
+        xo[i][1] = (size_t)min(16 * i + g + 8, t - 1) * cols + 8 * c;
+    }
+    /* the bytes of the next group in flight while the products of this one run */
+    uint4 nl0, nl1, nhv;
+    uint32_t nE;
+    {
+        const int gr = (kb >> 5) + c;
+        nl0 = __ldg((const uint4 *)(wr + 32 * gr));
+        nl1 = __ldg((const uint4 *)(wr + 32 * gr + 16));
+        nhv = __ldg((const uint4 *)(wr + cols + 16 * gr));
+        nE = wr[cols + cols / 2 + gr];
+    }
+    for (int k = kb; k < ke; k += 128) {
+        const uint4 l0 = nl0, l1 = nl1, hv = nhv;
+        const uint32_t E = (nE | 256u) * 0x00010001u;
+        if (k + 128 < ke) {
+            const int gr = ((k + 128) >> 5) + c;
+            nl0 = __ldg((const uint4 *)(wr + 32 * gr));
+            nl1 = __ldg((const uint4 *)(wr + 32 * gr + 16));
+            nhv = __ldg((const uint4 *)(wr + cols + 16 * gr));
+            nE = wr[cols + cols / 2 + gr];
+        }
+        /* step u: columns 8u .. 8u + 7 of the group: lo bytes 8u.., gaps of hi bytes 8 (u & 1).., high for u > 1 */
+        const uint32_t L[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w}, H[4] = {hv.x, hv.y, hv.z, hv.w};
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int sh = 4 * (u >> 1);
+            const uint32_t la = L[2 * u], lb = L[2 * u + 1], ha = H[2 * (u & 1)], hb = H[2 * (u & 1) + 1];
+            const uint32_t b0[2] = {bf12_frag(la, ha, sh, E), bf12_frag(la >> 16, ha >> 16, sh, E)};
+            const uint32_t b1[2] = {bf12_frag(lb, hb, sh, E), bf12_frag(lb >> 16, hb >> 16, sh, E)};
+            const int kk = k + 32 * u;   /* (x in the order of k_to_bf16_p128) */
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i >= mt) {
+                    break;
+                }
+                #pragma unroll
+                for (int pl = 0; pl < 1 + X2; ++pl) {
+                    const uint16_t *xp = pl ? xl : xh;
+                    const uint4 r0 = __ldg((const uint4 *)(xp + xo[i][0] + kk));
+                    const uint4 r1 = __ldg((const uint4 *)(xp + xo[i][1] + kk));
+                    const uint32_t a0[4] = {r0.x, r1.x, r0.y, r1.y}, a1[4] = {r0.z, r1.z, r0.w, r1.w};
+                    mma16816_bf16(acc[i], a0, b0);
+                    mma16816_bf16(acc[i], a1, b1);
+                }
+            }
+        }
+    }
+    const int n = n0 + 2 * c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = 16 * i + g;
+        if (i < mt && m < t) {
+            if (n < rows) out[(size_t)m * ldo + n] = acc[i][0];
+            if (n + 1 < rows) out[(size_t)m * ldo + n + 1] = acc[i][1];
+        }
+        if (i < mt && m + 8 < t) {
+            if (n < rows) out[(size_t)(m + 8) * ldo + n] = acc[i][2];
+            if (n + 1 < rows) out[(size_t)(m + 8) * ldo + n + 1] = acc[i][3];
+        }
+    }
+}
+
+/* KQ_BF12 rows w of at most BS_TMAX tokens in parts of a multiple of 128 columns (k_bf12_skinny; cols a
+ * multiple of 256). Sigma's shapes on a 3090, 32 / 64 tokens, x in two planes: 1.07-1.13 / 1.08-1.16 times
+ * the bfloat16 time (gg_gemm_bf16_sk), about 10% of a pass end to end, for 3.5 GB less of the card. The
+ * products of so few tokens do not wait on DRAM (bfloat16 gate/up at 32 tokens: 470 GB/s of 936), so the
+ * fewer bytes do not pay for the decode. A lane that decoded its 8 values a step (three narrow loads) took
+ * 1.6-2.0 times; a group a lane without the prefetch of the next, 1.21 / 1.16 (the large shapes slower, the
+ * small ones even); with x not permuted (k_to_bf16_p128), 1.21 / 1.48. */
+int bf12_sk_ok(int t, int cols)
+{
+    return t > 0 && t <= BS_TMAX && cols % 256 == 0;
+}
+
+void gg_gemm_bf12_sk(const float *x, size_t ldx, const uint8_t *w, float *out, size_t ldo, int t, int rows,
+                            int cols, uint16_t *xb, float *skp, cudaStream_t s, int x1)
+{
+    int kper;
+    bf16_sk_plan(t, rows, cols, &kper);
+    /* parts of a multiple of 128 columns (at most the parts of the plan: skp holds them) */
+    kper = (kper + 127) / 128 * 128;
+    const int S = (cols + kper - 1) / kper;
+    uint16_t *xl = x1 ? NULL : xb + (size_t)t * cols;
+    k_to_bf16_p128<<<(unsigned)(((int64_t)t * cols + 255) / 256), 256, 0, s>>>(x, ldx, xb, t, cols, xl);
+    dim3 grid((unsigned)((rows + 63) / 64), (unsigned)S);
+    float *dst = S > 1 ? skp : out;
+    const size_t ld = S > 1 ? (size_t)rows : ldo;
+    if (x1) {
+        k_bf12_skinny<0><<<grid, 256, 0, s>>>(xb, NULL, w, dst, ld, t, rows, cols, kper);
+    } else {
+        k_bf12_skinny<1><<<grid, 256, 0, s>>>(xb, xl, w, dst, ld, t, rows, cols, kper);
+    }
+    if (S > 1) {
+        k_sk_sum<<<(unsigned)(((int64_t)t * rows + 255) / 256), 256, 0, s>>>(skp, S, out, ldo, NULL, t, rows);
     }
 }
 
@@ -432,15 +684,13 @@ __global__ void k_to_f16_blocks(const float *x, int rows, int cols, __half *hi, 
     }
 }
 
-__global__ void k_enc_bias_clamp(float *y, const float *b, int rows, int cols, float lo, float hi);
-
 /* ENC_LINEAR of float16 rows w (wbf 2: a checkpoint's own float16 matrices):
  * x (t rows of cols float32) to its two float16 planes in xb (2 t cols
  * halves, then the t steps floats of the blocks' 1 / s: k_to_f16_blocks),
  * k_gemm_bf16_tc<1, 0, NF, 0, 1> (two products a fragment in float32 sums)
  * into out (t, rows), then the bias (or NULL) and the clamps omin, omax
  * (k_enc_bias_clamp). cols a multiple of 8. */
-static void gg_gemm_f16(const float *x, const uint16_t *w, const float *bias, float *out, int t, int rows,
+void gg_gemm_f16(const float *x, const uint16_t *w, const float *bias, float *out, int t, int rows,
                         int cols, uint16_t *xb, float imin, float imax, float omin, float omax, cudaStream_t s)
 {
     static int attr = 0;
@@ -476,7 +726,7 @@ static void gg_gemm_f16(const float *x, const uint16_t *w, const float *bias, fl
  * 3x3) to its bfloat16 planes in xb (xready: an earlier record did, the same
  * x), then k_gemm_bf16_tc<X2, 1, NF, 1>. The bits of ENC_GATHER then the
  * product (MuQ's convs: 4.4 ms of 32 a clip, and 1.3 GB, went to the copies). */
-static void gg_gemm_bf12_gather(const float *x, int src, int gc, const int *idx, int nb, const uint8_t *w,
+void gg_gemm_bf12_gather(const float *x, int src, int gc, const int *idx, int nb, const uint8_t *w,
                                 float *out, int t, int rows, uint16_t *xb, cudaStream_t s, int xready)
 {
     static int attr = 0;
@@ -507,20 +757,7 @@ static void gg_gemm_bf12_gather(const float *x, int src, int gc, const int *idx,
     }
 }
 
-/* RECLANK_GPU_BF12_FUSED: 1 (the default) the KQ_BF12 matrices of a large
- * group in k_gemm_bf16_tc<X2, 1> (the groups decoded into the fragments);
- * 0: chunks of bfloat16 rows in a scratch (gg_gemm_bf12), for a test. The
- * dense shapes of Qwen3.8 at 512 tokens (the 3090 at its 200 W cap): fused
- * 1.08-1.11 times the bfloat16 time, the scratch 1.07-1.35 (2.0 for 320 x
- * 10240); 2048 tokens: 1.10, 1.02-1.07. Without the decode (a test) the
- * fused kernel took 1.08: the cost is the three copies of a row of a step
- * (lo, hi, the exponent), not the decode. A decode of each tile once into
- * shared memory (an extra barrier a step) took 1.14. */
-/* the tokens of an X1 product of KQ_BF12 rows from which it decodes its rows once (gg_gemm_bf12's chunks)
- * in place of in each tile of tokens */
-#define BF12_CHUNK_T 1024
-
-static int bf12_fused_on(void)
+int bf12_fused_on(void)
 {
     static int on = -1;
     if (on < 0) {

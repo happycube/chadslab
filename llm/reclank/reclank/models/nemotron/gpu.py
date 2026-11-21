@@ -115,6 +115,19 @@ ZC_FLOAT = os.environ.get("RECLANK_NM_ZC_FLOAT", "0") == "1"
 GROUP_COST = {1: 0.036, 4: 0.071, 16: 0.374, 64: 0.761, 256: 1.304, 1024: 3.104, 2048: 3.75, 4096: 4.67}
 if os.environ.get("RECLANK_NM_GROUP_COST"):
     GROUP_COST = {int(a): float(b) for a, b in (kv.split(":") for kv in os.environ["RECLANK_NM_GROUP_COST"].split(","))}
+# Bolt on a GPU without tensor cores (Pascal, k_nm_gtile_q2p): the time of a run of each size, (s, s a token). A group of
+# more than ZC_ROWS rows (the tiles over the experts) costs much the same at any fill (the P6000, every expert hot:
+# 1024 rows 1.85 s + 0.70 ms a token, 256 1.09 s + 1.6 ms, 64 0.54 s + 4.7 ms, 16 0.32 s + 11.6 ms; 4 rows 36 ms, a
+# step 26 ms), so the tail of a prompt goes in one group partly filled or in groups of 4, not in a group of each size
+# whole (the server's prompt of 1488 tokens: 1024 + 256 + 3 x 64 + 16, 7.2 s). NemotronGPU.parts plans Bolt's runs by
+# it as Super's by GROUP_COST; RECLANK_NM_BOLT_COST "size:s:s_token,..." (any GPU), 0: the groups whole, the largest
+# first, as before
+BOLT_COST = {1: (0.0264, 0.0), 4: (0.0364, 0.00045), 8: (0.0529, 0.0004), 16: (0.315, 0.0116), 64: (0.537, 0.00466),
+             256: (1.091, 0.00163), 1024: (1.852, 0.000703)}
+BOLT_COST_SET = bool(os.environ.get("RECLANK_NM_BOLT_COST"))
+if BOLT_COST_SET:
+    BOLT_COST = None if os.environ["RECLANK_NM_BOLT_COST"] == "0" else {
+        int(a): (float(b), float(c)) for a, b, c in (kv.split(":") for kv in os.environ["RECLANK_NM_BOLT_COST"].split(","))}
 # Super's prompt groups (NM_PLAN): the cost of a pair of a cold expert on the CPU and of a cold expert
 # on the GPU (its copy over the link: 3.17 MB at ~10.6 GB/s), ns; RECLANK_NM_PLAN_CPU=0: every pair on
 # the GPU
@@ -1188,9 +1201,10 @@ class NemotronGPU:
     LANE_ATTRS = ("cache", "cache_dev", "progs", "_bufs", "_ascr", "media", "lane_id")
 
     def __init__(self, model, ctx=8192, hot_gb=None, counts=None, graph=True, reserve_gb=0.0, free0=None,
-                 link_gbps=None, zc_reg=None):
+                 link_gbps=None, zc_reg=None, ctx_fit=False):
         """free0, link_gbps, zc_reg: a reload of the device half after a release (docs/GPU_SWAP_PLAN.md
-        3.6): the load's free memory and link rate (its plan), its host memory registered for the GPU."""
+        3.6): the load's free memory and link rate (its plan), its host memory registered for the GPU.
+        ctx_fit: the context the largest up to ctx that keeps every routed expert hot (fit_ctx; self.ctx)."""
         from reclank.backends.cuda.runtime import caps
         self._init = dict(ctx=ctx, hot_gb=hot_gb, counts=counts, graph=graph, reserve_gb=reserve_gb)
         self._model0 = model
@@ -1203,6 +1217,9 @@ class NemotronGPU:
         # Super's NVFP4 experts (KQ_NV4 rows): the hot pairs of a step or a verify group by NM_HOT_NV4, a
         # prompt group's on the CPU (NM_GROUP_MOE reads IQ2_XXS rows only; S6)
         self.nv4 = model.experts(min(cfg.moe), "up").type == KQ_NV4
+        if ctx_fit and hot_gb is None:
+            ctx = self.fit_ctx(ctx, reserve_gb)
+            self._init["ctx"] = ctx         # (a reload: the same context)
         self.ctx = ctx
         self.graph = graph
         self.groups = GROUPS
@@ -1630,6 +1647,24 @@ class NemotronGPU:
     def bstaged(self, t):
         """A Bolt prompt group of t rows takes its cold experts by the copies to the stage buffers (BSTAGE)."""
         return self._bst is not None and t >= BSTAGE_MIN and t > ZC_ROWS
+
+    def fit_ctx(self, cap, reserve_gb=0.0):
+        """The largest context up to cap, a multiple of 4096, whose cache leaves every routed expert hot by the sizing of
+        __init__ (free0 less the dense weights, the cache, the prompt groups' programs, MARGIN_GB, the reserve and Bolt's
+        two stage buffers of an expert each); cap when they do not fit beside 4096 positions (and RECLANK_GPU_HOT_GB
+        set: cap). Bolt on the P6000 (24 GB, the drafter's reserve): 110592 (98304 kept them all, 131072 99%)."""
+        if os.environ.get("RECLANK_GPU_HOT_GB"):
+            return cap
+        cfg = self.cfg
+        per = {i: (self.m.experts(i, "up").data.nbytes + self.m.experts(i, "down").data.nbytes) // E
+               for i, (E, _inner, _k) in cfg.moe.items()}
+        total = sum(per[i] * cfg.moe[i][0] for i in cfg.moe)
+        bst = 2 * self.bstage_buf(total, per, None) if self._bstage_want() else 0
+        room = (self.free0 - self.dense_bytes() - self.prompt_bytes() - (MARGIN_GB + reserve_gb) * 1e9 - bst - total
+                - 1e6)          # (1 MB: the share's float rounding)
+        kv0 = self.kv_bytes(0)
+        n = int((room - kv0) // max(1, self.kv_bytes(1) - kv0)) // 4096 * 4096
+        return cap if n < 4096 else min(cap, n)
 
     def kv_bytes(self, ctx):
         c = self.cfg
@@ -2275,17 +2310,34 @@ class NemotronGPU:
         self.cache_dev.finish()
 
     def parts(self, n, room):
-        """The tokens of each run of a prompt of n tokens (room: the positions the cache has left). Bolt:
-        the groups of GROUPS whole, the largest first. Super (NM_PLAN's groups): the runs of the least
-        time by GROUP_COST, a group taking fewer tokens than its rows where that is faster (943 tokens
-        one group of 1024, not 3 x 256 + 2 x 64 + ...; a group of 16 is slower than four of 4)."""
-        if not self.nv4 or self.zc_tables is None:
+        """The tokens of each run of a prompt of n tokens (room: the positions the cache has left): the runs of the
+        least time by a cost of each size (plan), a group taking fewer tokens than its rows where that is faster
+        (943 tokens one group of 1024, not 3 x 256 + 2 x 64 + ...; a group of 16 is slower than four of 4). Super
+        (NM_PLAN's groups): GROUP_COST; Bolt: BOLT_COST where it holds (bolt_cost), else the groups of GROUPS
+        whole, the largest first."""
+        if self.nv4 and self.zc_tables is not None:
+            return self.plan(n, room, {s: (c, 0.0) for s, c in GROUP_COST.items()})
+        cost = None if self.nv4 else self.bolt_cost()
+        if cost is None:
             out, c0 = [], 0
             while c0 < n:
                 out.append(next((s for s in self.groups[::-1] if s <= n - c0), 1))
                 c0 += out[-1]
             return out
-        sizes = [s for s in (1,) + self.groups if s in GROUP_COST]
+        return self.plan(n, room, cost)
+
+    def bolt_cost(self):
+        """Bolt's BOLT_COST on a GPU like the one it was measured on (dp4a, no tensor cores) or when it is given; else
+        None (the groups whole)."""
+        from reclank.backends.cuda.runtime import caps
+        if BOLT_COST is None or not (BOLT_COST_SET or (caps().get("dp4a") and not caps().get("tc"))):
+            return None
+        return BOLT_COST
+
+    def plan(self, n, room, cost):
+        """parts' runs of n tokens by cost {size: (s, s a token)}: the groups of the largest size whole while more
+        than two of them are left, then the least time of the rest (a run of s rows taking at most s tokens)."""
+        sizes = [s for s in (1,) + self.groups if s in cost]
         head = []
         top = self.groups[-1]
         while n > 2 * top and room - n >= 0:
@@ -2299,7 +2351,7 @@ class NemotronGPU:
                 # (a group of s rows at the end of the cache: NM_KV writes all its rows)
                 if s > m and n - m + s > room:
                     continue
-                c = GROUP_COST[s] + best[max(0, m - s)]
+                c = cost[s][0] + cost[s][1] * min(s, m) + best[max(0, m - s)]
                 if c < best[m]:
                     best[m], pick[m] = c, s
         out, m = head, n

@@ -76,7 +76,7 @@ def test_pack_keeps_the_arrays_of_an_unknown_opcode():
     b = np.zeros(64, np.float32)
     prog.temps += [a, b]
     prog.emit(P.ADD, np.ones(64, np.float32), np.ones(64, np.float32), a, 64)
-    prog.emit(P.ENC_ADD, a, b, 64)          # not in WRITES
+    prog.emit(P.ENC_ELU, a, b, 64)          # not in WRITES (ENC_ADD, the test's first, now is)
     prog.finish()
     info = alloc.pack(prog)
     assert info.packed == 0

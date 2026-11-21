@@ -66,3 +66,36 @@ def test_cpu_runner_fails_on_an_unknown_code():
     p.finish()
     with pytest.raises(RuntimeError, match="-4"):
         p.run()
+
+
+def test_table_version_in_header():
+    m = re.search(r"#define GP_TABLE_VERSION 0x([0-9A-F]{16})LL", _cat([O.HEADER]))
+    assert m and int(m.group(1), 16) == O.TABLE_VERSION, "run python -m reclank.ir.opcodes"
+
+
+def test_table_version_follows_the_codes(monkeypatch):
+    v0 = O.table_version()
+    name, code, runners, text = O.TABLE[-1]
+    monkeypatch.setattr(O, "TABLE", O.TABLE[:-1] + [(name, code, runners, text + " (a new text)")])
+    assert O.table_version() == v0, "the texts are not part of the version"
+    monkeypatch.setattr(O, "TABLE", O.TABLE[:-1] + [(name, code + 1000, runners, text)])
+    assert O.table_version() != v0
+
+
+def test_check_lib_refuses_another_table():
+    import pytest
+
+    class Lib:
+        def __init__(self, v):
+            self.rc_table_version = lambda: v
+
+    O.check_lib(Lib(O.TABLE_VERSION), "rc_table_version", "a library")
+    with pytest.raises(RuntimeError, match="opcode table"):
+        O.check_lib(Lib(O.TABLE_VERSION ^ 1), "rc_table_version", "a library")
+    with pytest.raises(RuntimeError, match="rebuild"):
+        O.check_lib(object(), "rc_table_version", "a library")
+
+
+def test_libraries_give_the_version():
+    assert "int64_t rc_table_version(void)" in _cpu()
+    assert 'extern "C" int64_t rc_gpu_table_version(void)' in _gpu()

@@ -139,6 +139,7 @@ __device__ __forceinline__ const uint8_t *ds_slot_w(const gp_rec *r, const int64
  * order (each pair's sums are its own); their count. Every thread calls it,
  * for the chunks of the pairs in turn (a group of any size). */
 __device__ int ds_hot_pairs(const int *idx, int ex, int p0, int np, int k, int *pl, int *cnt)
+#if defined(__CUDA_ARCH__)
 {
     __syncthreads();            /* the chunk before is done with pl */
     if (threadIdx.x == 0) {
@@ -157,3 +158,6 @@ __device__ int ds_hot_pairs(const int *idx, int ex, int p0, int np, int k, int *
     __syncthreads();
     return *cnt < DS_HOT_MAXP ? *cnt : DS_HOT_MAXP;
 }
+#else
+;
+#endif

@@ -71,9 +71,9 @@ __host__ __device__ __forceinline__ size_t pr_row_bytes(int type, int cols)
            pr_r16(c / 4 + c / 32 + c / 128);
 }
 
-__device__ const uint32_t pr_iq3xxs_grid[256] = IQ3XXS_GRID;
-__device__ const uint32_t pr_iq3s_grid[512] = IQ3S_GRID;
-__device__ const uint64_t pr_iq2xs_grid[512] = IQ2XS_GRID;
+static __device__ const uint32_t pr_iq3xxs_grid[256] = IQ3XXS_GRID;
+static __device__ const uint32_t pr_iq3s_grid[512] = IQ3S_GRID;
+static __device__ const uint64_t pr_iq2xs_grid[512] = IQ2XS_GRID;
 /* (the IQ2_XXS grid and the 64-bit sign masks of a 7-bit sign index: nm_iq2_grid, nm_iq2_signs64 of iq2.cuh) */
 
 /* the 16 values of IQ4_NL / IQ4_XS's codes (ggml kvalues_iq4nl), 4 to a word */

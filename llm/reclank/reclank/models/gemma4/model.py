@@ -414,6 +414,41 @@ class KVCache:
         return n
 
 
+class KQMat:
+    """A matrix of a GGUF file in its stored rows (a BF12 file of scripts/convert_gemma4_bf12.py): data
+    (uint8, a view of the file), the ggml type, rows, cols, and c(), as e4b._KQ. The GPU programs take
+    it as a GGUF product (program._is_kq: GP_KQ_LINEAR, the BF12 kernels); the CPU's products are
+    cops.kq_linear (float32 x)."""
+
+    def __init__(self, data, type_, rows, cols):
+        self.data, self.type, self.rows, self.cols = data, type_, rows, cols
+        self.shape = (rows, cols)
+
+    def c(self):
+        return (self.data, self.type)
+
+    @property
+    def nbytes(self):
+        return self.data.nbytes
+
+
+# The GGUF type of the matrices that dtype "int4" keeps as KQMat (their rows as stored): BF12.
+KQ_DENSE_TYPES = (57,)
+
+
+def kq_linear(x, m):
+    """x (t, cols) times a KQMat on the CPU (cops.kq_linear: float32 x for BF12)."""
+    from reclank.backends.cpu import cops
+    x = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, m.cols)
+    t = x.shape[0]
+    out = np.empty((t, m.rows), dtype=np.float32)
+    xq = np.zeros((t, m.cols), np.int8)
+    xs = np.zeros((t, m.cols // 32), np.float32)
+    xm = np.zeros((t, m.cols // 16), np.float32)
+    cops.kq_linear(m.data, m.type, m.rows, m.cols, xq, xs, xm, x, t, out)
+    return out
+
+
 class Model:
     """Load the weights and run the Gemma 4 12B model.
 
@@ -431,6 +466,10 @@ class Model:
         self._embed_s = None
         self._embed_q6k = None
         self._embed_q6k_bytes = None
+        self._embed_kq = None
+        # True when the dense matrices are KQMat (a BF12 file): the fused int4 kernels of the CPU
+        # paths do not take them
+        self._kq_dense = False
         self._norm_w = None
         self._dtype = "f32"
         # The soft-token spans of the prompt that prefill runs now (media.Span).
@@ -459,6 +498,22 @@ class Model:
         self.prompt_act = ops.prompt_act(cfg.enable_moe_block)
 
     # ---- weights -----------------------------------------------------------
+    def _kq_src(self, name):
+        """The matrix name of a GGUF source as a KQMat (a view of its rows in the file) when its type
+        is one of KQ_DENSE_TYPES (BF12), else None."""
+        tensors, to_g = getattr(self.st, "tensors", None), getattr(self.st, "_gguf", None)
+        if tensors is None or to_g is None or not hasattr(self.st, "raw"):
+            return None
+        try:
+            g = to_g(name)
+        except KeyError:
+            return None
+        dims, t, _o = tensors[g]
+        if t not in KQ_DENSE_TYPES or len(dims) != 2:
+            return None
+        raw, dims, t = self.st.raw(g)
+        return KQMat(np.asarray(raw).view(np.uint8).reshape(-1), int(t), int(dims[1]), int(dims[0]))
+
     def _load_layer(self, i, dtype):
         """Load the weights of one layer. Use the given dtype for the projections.
 
@@ -487,6 +542,12 @@ class Model:
             src_keys = list(_PROJ_KEYS) + ([] if plan.k_eq_v else ["self_attn.v_proj"])
             for key in src_keys:
                 src = p + key + ".weight"
+                kq = self._kq_src(src) if dtype == "int4" else None
+                if kq is not None:
+                    # a BF12 file: the rows as stored (the GPU's GP_KQ_LINEAR, the CPU's kq_linear)
+                    w[key] = kq
+                    self._kq_dense = True
+                    continue
                 if self._cache is not None:
                     w[key] = (self._cache.read(src + suffix), self._cache.read(src + ".scale"))
                 else:
@@ -507,6 +568,8 @@ class Model:
                     w[key] = parts
             if self._packed:
                 for key in src_keys:
+                    if isinstance(w[key], KQMat):
+                        continue
                     q, s = w[key]
                     if q.shape[0] % 16 == 0 and q.shape[1] % 16 == 0:
                         w[key] = (q, s, ops.pack_int8_16x16(q))
@@ -612,13 +675,19 @@ class Model:
         self._embed_s = None
         self._embed_q6k = None
         self._embed_q6k_bytes = None
+        self._embed_kq = None
         src = PREFIX + "embed_tokens.weight"
         keep_head = getattr(self.st, "keep_embedding_bf16", False)
         # An EXL3 directory has a head of its own (lm_head, 6 bits) in place of
         # the tied embeddings.
         self._head_e3 = self.st.e3("lm_head") if dtype == "exl3" and self.st.is_e3("lm_head") else None
+        kq_head = self._kq_src(src) if dtype == "int4" else None
         if dtype == "exl3":
             self._embed_bf16 = self.st.get_bf16(src)
+        elif kq_head is not None:
+            # A BF12 token table (the tied head): its rows as stored, for the token rows (kq_rows) and
+            # the head (the GPU's BF12 kernels, the CPU's kq_linear)
+            self._embed_kq = kq_head
         elif dtype in ("bf16", "int8", "int4") and self._is_q6k_embed(src):
             # The file keeps the tied output head in Q6_K. Hold the blocks in
             # place. The load step then does no dequantize of the table, and
@@ -679,6 +748,8 @@ class Model:
         self._embed_s = None
         self._embed_q6k = None
         self._embed_q6k_bytes = None
+        self._embed_kq = None
+        self._kq_dense = False
         self._norm_w = None
         self._dtype = "f32"
         self.keep_weights = False
@@ -696,6 +767,8 @@ class Model:
 
     def linear(self, x, w):
         """Multiply x by W. Use the kernel of the resident dtype."""
+        if isinstance(w, KQMat):
+            return kq_linear(x, w)
         if self._dtype == "exl3":
             from reclank.backends.cpu import cops
             return cops.e3_linear(w.data, w.K, w.rows, w.cols, x)
@@ -859,6 +932,10 @@ class Model:
     def embed(self, input_ids):
         """Return the input embeddings for the token ids. Multiply by the embedding scale."""
         ids = np.asarray(input_ids, dtype=np.int64)
+        if self._embed_kq is not None:
+            from reclank.backends.cpu import cops
+            k = self._embed_kq
+            return cops.kq_rows(k.data, k.type, k.cols, ids) * self.cfg.embed_scale
         if self._embed_q6k is not None:
             return self.st.q6k_dequant(self._embed_q6k[ids], self.cfg.hidden_size) * self.cfg.embed_scale
         if self._embed_q is not None:
@@ -893,7 +970,7 @@ class Model:
         self._gpu_release(cache)
         if (_PROGRAM and (t == 1 or ops.mt_ready(t)) and hook is None and not media
                 and max_layers is None and isinstance(cache, KVCache)
-                and self._dtype == "int4" and self.keep_weights
+                and self._dtype == "int4" and self.keep_weights and not self._kq_dense
                 and not (getattr(cache, "split", False) and t > 1
                          and not forms_parts_group(self, t))):
             # One decode step, or the group of an MTP verify step, as one
@@ -902,7 +979,7 @@ class Model:
             from reclank.models.gemma4 import forms
             if forms.ready(self, cache) is not None:
                 return forms.decode_step(self, cache, input_ids, int(start_pos))
-        if t > 1 and hook is None and max_layers is None:
+        if t > 1 and hook is None and max_layers is None and not self._kq_dense:
             # A prompt block as one program (reclank/models/gemma4/prompt.py): the kernels
             # of the loop below, so the same bits, with no Python between them.
             # The soft rows of media and their attention too.
@@ -947,9 +1024,9 @@ class Model:
         emit(hook, p + "post_attention_layernorm", h)
         x = residual + h
         residual = x
-        fuse_norm = (x.shape[0] == 1 and self._dtype == "int4"
+        fuse_norm = (x.shape[0] == 1 and self._dtype == "int4" and not self._kq_dense
                      and ops.int4_multi4_ready())
-        mt = self._dtype == "int4" and ops.mt_ready(x.shape[0])
+        mt = self._dtype == "int4" and not self._kq_dense and ops.mt_ready(x.shape[0])
         if fuse_norm:
             # The norm of the row, then the gate and the up projection, in one
             # call. The two projections also share the input row: one kernel
@@ -1023,8 +1100,8 @@ class Model:
         hd = plan.head_dim
         t = x.shape[0]
 
-        mt = self._dtype == "int4" and ops.mt_ready(t)
-        if t == 1 and self._dtype == "int4" and ops.int4_multi4_ready():
+        mt = self._dtype == "int4" and not self._kq_dense and ops.mt_ready(t)
+        if t == 1 and self._dtype == "int4" and not self._kq_dense and ops.int4_multi4_ready():
             # One call serves the query, the key, and the value projection.
             vp = None if plan.k_eq_v else w["self_attn.v_proj"]
             qf, kf, vf, _ = ops.int4_multi4(
@@ -1470,6 +1547,8 @@ class Model:
             out = self._parts_logits[-x.shape[0]:].copy()
         elif getattr(self, "_head_e3", None) is not None:
             out = self.linear(np.ascontiguousarray(x, np.float32), self._head_e3)
+        elif self._embed_kq is not None:
+            out = kq_linear(x, self._embed_kq)
         elif self._embed_q6k is not None:
             out = ops.linear_q6k(x, self._embed_q6k_bytes, self.cfg.hidden_size)
         elif self._embed_q is not None:

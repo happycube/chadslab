@@ -1,3 +1,4 @@
+#pragma once
 /* ---------- the other block formats of Unsloth's UD files: Q2_K, Q3_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
  * IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS ----------
  * Ported from ggml (ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT License; Copyright (c)
@@ -29,11 +30,11 @@
 #define KQ_IQ4_XS 23
 #define KQ_IQ1_M 29
 
-__device__ const uint32_t kq_iq3xxs_grid[256] = IQ3XXS_GRID;
-__device__ const uint32_t kq_iq3s_grid[512] = IQ3S_GRID;
-__device__ const uint64_t kq_iq2xs_grid[512] = IQ2XS_GRID;
-__device__ const uint64_t kq_iq2s_grid[1024] = IQ2S_GRID;
-__device__ const uint64_t kq_iq1s_grid[2048] = IQ1S_GRID;
+static __device__ const uint32_t kq_iq3xxs_grid[256] = IQ3XXS_GRID;
+static __device__ const uint32_t kq_iq3s_grid[512] = IQ3S_GRID;
+static __device__ const uint64_t kq_iq2xs_grid[512] = IQ2XS_GRID;
+static __device__ const uint64_t kq_iq2s_grid[1024] = IQ2S_GRID;
+static __device__ const uint64_t kq_iq1s_grid[2048] = IQ1S_GRID;
 
 /* (constexpr: the kernels of one type, k_kq_ft) */
 __host__ __device__ constexpr bool kq_iq_c(int type)

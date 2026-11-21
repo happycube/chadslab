@@ -38,6 +38,7 @@ typedef struct {
     int n_ev;
     cudaEvent_t *ev;     /* the events of the GP_TO_HOST records */
     __half *xh;          /* the float16 copy of the input of a product */
+    __half *xh2;         /* (xh's twin for the records of a branch, GP_F_SIDE: the int8 rows of k_gemm_q8) */
     size_t xh_n;
     uint16_t *w16;       /* the bfloat16 rows of a chunk of a KQ_BF12 matrix (gg_gemm_bf12) */
     size_t w16_n;
@@ -48,6 +49,7 @@ typedef struct {
     int *hl;             /* the lists of the DeepSeek hot experts (ds_hot_tc6) */
     size_t hl_n;         /* (ints) */
     int8_t *kqx;         /* the int8 rows of the products of large groups (k_kq_tc) */
+    int8_t *kqx2;        /* (kqx's twin for the records of a branch, GP_F_SIDE: null when there are none) */
     size_t kqx_n;        /* its values; then xs and xsum, kqx_n / 32 floats each */
     int tc;              /* 1: the tensor cores for a large group */
     int tcreq;           /* the program asks for tc (the caps aside): the int8 tiles of
@@ -59,8 +61,13 @@ typedef struct {
                           * also with tc 0 (the queries and keys have a norm) */
     int x1;              /* 1: x as one bfloat16 plane (8 bits) in the BF12 products of a
                           * large group (k_gemm_bf16_tc) and q, k, v, p in ENC_ATTN_X2
-                          * (k_enc_attn_x2 X1), the program's own choice (load bit 32;
+                          * (k_enc_attn_x2 X1) and in the split products of bfloat16 rows
+                          * (gg_gemm_bf16_sk), the program's own choice (load bit 32;
                           * RECLANK_GPU_BF16_TC=8 does the products for every program) */
+    int sk;              /* 1: the bfloat16 rows' products of few tokens in parts of the columns
+                          * (gg_gemm_bf16_sk), the program's own choice (load bit 64) */
+    float *skp;          /* their parts (S t rows floats) */
+    size_t skp_n;
     int kqx_lo;          /* 1: kqx has the lo plane of the int16 form (kt_lo) */
     uint8_t *e3;         /* the scratch of the KQ_E3 products (e3_ws_bytes) */
     size_t e3_n;

@@ -1,3 +1,4 @@
+#include "rc_all.cuh"
 /* KQ_NV4 rows (FP4-Local's MTP head, fp4local_st.mtp_head_nvfp4: the drafts only) for a step or a few
  * tokens: the generic k_kq_linear took a warp a row and a byte a value (2.7 ms for the 248320 rows of
  * the head, 133 GB/s). Here a warp takes R rows; each lane 4 bytes of codes (8 values: 4 of the low
@@ -79,9 +80,6 @@ __global__ void __launch_bounds__(256) k_nv4_gemv(const uint8_t *w, int rows, in
         }
     }
 }
-
-#define NV4_R 8             /* the rows of a warp */
-#define NV4_SW 4096         /* the columns of a slice of x (k_nv4_gemv2) */
 
 /* The same product, a block of 16 bytes a lane: lane l takes block b0 + l of each of the R rows of
  * its warp (the 512 bytes of 32 blocks of a row a load of the warp, R rows of them in flight), the
@@ -194,7 +192,7 @@ __global__ void __launch_bounds__(256) k_nv4_gemv2(const uint8_t *w, int rows, i
     }
 }
 
-static int nv4_sms(void)
+int nv4_sms(void)
 {
     static int n = 0;
     if (n == 0) {
@@ -207,7 +205,7 @@ static int nv4_sms(void)
 }
 
 /* RECLANK_GPU_NV4_GEMV=0: the generic kernel */
-static int nv4_gemv_off(void)
+int nv4_gemv_off(void)
 {
     static int off = -1;
     if (off < 0) {
@@ -218,7 +216,7 @@ static int nv4_gemv_off(void)
 }
 
 /* RECLANK_GPU_NV4_GEMV2=0: the first form (a word a lane) */
-static int nv4_gemv2_off(void)
+int nv4_gemv2_off(void)
 {
     static int off = -1;
     if (off < 0) {
@@ -229,8 +227,8 @@ static int nv4_gemv2_off(void)
 }
 
 /* GP_KQ_LINEAR of KQ_NV4 rows for t <= 8 (else 1: the generic kernel) */
-static int nv4_linear_launch(const float *x, const uint8_t *w, int rows, int cols, int t, float *out, cudaStream_t s,
-                             const gp_rec *rp = NULL, const int64_t *re = NULL)
+int nv4_linear_launch(const float *x, const uint8_t *w, int rows, int cols, int t, float *out, cudaStream_t s,
+                             const gp_rec *rp, const int64_t *re)
 {
     /* (rp: the kernels read x, w and out in the record, GG_RP_KQ) */
     const float *xa = rp != NULL ? NULL : x;

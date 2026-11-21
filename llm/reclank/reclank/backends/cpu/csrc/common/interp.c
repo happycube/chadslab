@@ -1954,6 +1954,109 @@ static void gp_step(const gp_rec *r, int64_t *e)
         }
         break;
     }
+    case GP_DG_SAMPLE: {
+        /* z, probs, temp, ban, eos, u, ent, am, draw, t, vocab, neos, pmax, praw: a row a task
+         * (the GPU's k_dg_sample in one pass of each kind, its sums in double): z in place
+         * z / temp (eos -inf where ban), its first argmax, the softmax into probs, the entropy,
+         * the inverse-CDF sample of u; pmax (or 0) the argmax's probability, praw (or 0) its
+         * probability under the raw logits. */
+        float *z = GP_P(float, 0), *probs = GP_P(float, 1);
+        const float *temp = GP_P(const float, 2), *u = GP_P(const float, 5);
+        const int32_t *ban = GP_P(const int32_t, 3), *eos = GP_P(const int32_t, 4);
+        float *ent = GP_P(float, 6), *pmax = GP_P(float, 12), *praw = GP_P(float, 13);
+        int32_t *am = GP_P(int32_t, 7), *draw = GP_P(int32_t, 8);
+        int t = GP_I(9), vocab = GP_I(10), neos = GP_I(11);
+        float inv_t = 1.0f / *temp;
+        #pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < t; ++i) {
+            float *zr = z + (int64_t)i * vocab, *pr = probs + (int64_t)i * vocab;
+            float mx = -INFINITY, ma = -INFINITY, rm = -INFINITY;
+            double rs = 0.0;
+            int mi = 0;
+            for (int c = 0; c < vocab; ++c) {
+                float r0 = zr[c], v = r0 * inv_t;
+                if (praw != NULL) {     /* the raw logits' online softmax sum */
+                    if (r0 > rm) {
+                        rs = (rm == -INFINITY ? 0.0 : rs * exp((double)rm - r0)) + 1.0;
+                        rm = r0;
+                    } else {
+                        rs += exp((double)r0 - rm);
+                    }
+                }
+                if (ban[i]) {
+                    for (int k = 0; k < neos; ++k) {
+                        if (c == eos[k]) {
+                            v = -INFINITY;
+                        }
+                    }
+                }
+                zr[c] = v;
+                if (v > mx) {
+                    mx = v;
+                    mi = c;
+                    ma = r0;
+                }
+            }
+            am[i] = mi;
+            double se = 0.0, sez = 0.0;
+            for (int c = 0; c < vocab; ++c) {
+                float d = zr[c] - mx;
+                float ex = d == -INFINITY ? 0.0f : expf(d);
+                pr[c] = ex;
+                se += ex;
+                sez += d == -INFINITY ? 0.0 : (double)ex * d;
+            }
+            if (praw != NULL) {
+                praw[i] = (float)(exp((double)ma - rm) / rs);
+            }
+            float S = (float)se, invS = 1.0f / S;
+            ent[i] = (float)(log(se) - sez / se);
+            if (pmax != NULL) {
+                pmax[i] = invS;
+            }
+            double target = (double)u[i] * se, acc = 0.0;
+            int pick = -1, last = -1;
+            for (int c = 0; c < vocab; ++c) {
+                float ex = pr[c];
+                if (ex > 0.0f) {
+                    last = c;
+                }
+                acc += ex;
+                if (pick < 0 && acc > target) {
+                    pick = c;
+                }
+                pr[c] = ex * invS;
+            }
+            draw[i] = pick >= 0 ? pick : (last >= 0 ? last : mi);
+        }
+        break;
+    }
+    case GP_SG_MEAN: {
+        /* probs, E, out, part, t, vocab, ed: out row i = sum_v probs[i, v] E[v] (ed 16; part,
+         * the GPU's scratch, unused), a row a task, the sums in order */
+        const float *p = GP_P(const float, 0), *E = GP_P(const float, 1);
+        float *out = GP_P(float, 2);
+        int t = GP_I(4), vocab = GP_I(5), ed = GP_I(6) < 64 ? GP_I(6) : 64;
+        #pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < t; ++i) {
+            const float *pr = p + (int64_t)i * vocab;
+            float acc[64];
+            for (int d = 0; d < ed; ++d) {
+                acc[d] = 0.0f;
+            }
+            for (int v = 0; v < vocab; ++v) {
+                const float w = pr[v], *ev = E + (int64_t)v * ed;
+                #pragma omp simd
+                for (int d = 0; d < ed; ++d) {
+                    acc[d] += w * ev[d];
+                }
+            }
+            for (int d = 0; d < ed; ++d) {
+                out[(int64_t)i * ed + d] = acc[d];
+            }
+        }
+        break;
+    }
     case GP_ENC_SCATTER: {
         /* x, idx (n) int32, y, n, cols: y row idx[i] = x row i (none for an
          * index < 0); the other rows of y stay */
@@ -2484,6 +2587,13 @@ int rc_profile(const int64_t *prog, double *ms)
         free(e);
     }
     return 0;
+}
+
+/* The version of the opcode table this library was built from (GP_TABLE_VERSION): cops checks it at the
+ * load (opcodes.check_lib). */
+int64_t rc_table_version(void)
+{
+    return (int64_t)GP_TABLE_VERSION;
 }
 
 int rc_run(const int64_t *prog, int limit)

@@ -465,3 +465,23 @@ from the host's DRAM (~52 ms at its ~53 GB/s), whoever reads them (NM_TAKE 0, au
 7.01 GB (the Mamba projections 4.52 in MXFP8, the shared experts 1.0 in NVFP4, the head 0.55, the latent projections
 and the gate 0.65 in BF12): no room for hot experts. NVFP4 Mamba projections would free ~2 GB (~11 tok/s), a change
 of the model's numbers not made.
+
+### The P6000's server: the context that keeps every expert, and the runs of a prompt
+
+- `--ctx-fit` (serve_bolt.sh `CTX=fit`): NemotronGPU.fit_ctx, the largest context up to `--ctx` (a multiple of 4096)
+  whose cache leaves every routed expert hot by the sizing of the load. The P6000 with the drafter: 110592 (262144:
+  93% hot; 196608 96%, 131072 99%, 98304 100%). The server's chats 45.8 -> 50.8 tok/s; a prompt of 99,356 tokens fills
+  it (147 tok/s, the card 23.7 of 24.6 GB).
+- A server request's prompt was ~2x the bench's (1262 tokens 6.7 s, 188 tok/s, against 369 for 1024): not the
+  server, the save or the drafter (its inject 0.1-0.35 s a request) but the runs. Bolt took the groups of GROUPS
+  whole, the largest first, and on Pascal a group of more than ZC_ROWS rows costs much the same at any fill (the
+  tiles over every expert; the P6000, every expert hot: 1024 rows 1.85 s + 0.70 ms a token, 256 1.09 s + 1.6 ms, 64
+  0.54 s + 4.7 ms, 16 0.32 s + 11.6 ms; 4 rows 36 ms, a step 26 ms; 8 rows on the step's kernels 56 ms). Now
+  NemotronGPU.parts plans Bolt's runs as Super's (plan) by BOLT_COST (those costs: a fixed part and one a token),
+  on GPUs with dp4a and no tensor cores (RECLANK_NM_BOLT_COST: another table, any GPU; 0: the groups whole): the tail
+  in one group partly filled (NM_MAMBA's nreal) or in groups of 4. Prompts 187 / 766 / 1312 / 1577 tokens 3.4 / 7.3 /
+  5.2 / 6.8 -> 1.5 / 2.5 / 4.5 / 4.9 s; whole groups (7168) the same. The server: 1262 tokens 6.7 -> 4.6 s, a chat's
+  prompt of 30-60 tokens 0.7-1.8 -> 0.3-0.7 s; 9.8K 32.7 -> 30.8 s. Teacher-forced against the groups whole: KL of the
+  steps 1.2-1.9e-3 (prompts in groups of 4: 1.7-2.1e-3), argmax 48/49; greedy texts part at near-ties. The same at
+  262144 (93% hot). Not measured: tensor-core GPUs (the 3060; their groups whole as before), an 8-row group in
+  GROUPS (56 ms: 7 ms a token against 9.5 for 4 rows; a short tail ~25% faster).

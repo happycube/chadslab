@@ -28,10 +28,11 @@ from reclank.backends.cpu import cops  # noqa: E402
 
 
 def _x2_qmax():
-    """X2_QMAX of the int16 form (kernels/gemm/int4_q8.cu: 128 hi + lo, |lo| <= 64)."""
+    """X2_QMAX of the int16 form (kernels/gemm/int4_q8.cuh, the interface of int4_q8.cu: 128 hi + lo,
+    |lo| <= 64)."""
     import re
     src = os.path.join(os.path.dirname(P.__file__), "..", "backends", "cuda", "csrc", "kernels", "gemm",
-                       "int4_q8.cu")
+                       "int4_q8.cuh")
     return float(re.search(r"#define X2_QMAX (\d+)", open(src).read()).group(1))
 
 

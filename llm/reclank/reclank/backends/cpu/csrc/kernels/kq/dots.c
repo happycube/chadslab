@@ -352,11 +352,33 @@ static float kq_dot_q8_0(const uint8_t *w, int cols, const int8_t *xq, const flo
     return _mm512_reduce_add_ps(acc);
 }
 
+/* RECLANK_KQ_PF_Q4K: kq_dot_q45k's prefetch distance (bytes; else RECLANK_KQ_PF's, else 2048; 0: none), as
+ * kq_dot_q6k's: the rows of a task are one run, so ahead is the next row. This tier reads Q4_K a row at a
+ * time (no dot2): one thread 4.7 -> 5.7 GB/s of memory, 20 of a socket 82 -> 100 (1024) and 102 (2048);
+ * Hy4-flash's cold experts of a decode step on 40 threads 417 -> 349 (1024) -> 327-342 us a layer (2048,
+ * 4096 the same). Only loads: the same bits. */
+static int kq_pf45_bytes(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        const char *v = getenv("RECLANK_KQ_PF_Q4K"), *g = getenv("RECLANK_KQ_PF");
+        n = v ? atoi(v) : g ? atoi(g) : 2048;
+    }
+    return n;
+}
+
 static float kq_dot_q45k(const uint8_t *w, int cols, int five, const int8_t *xq, const float *S)
 {
+    const int pf = kq_pf45_bytes();
     size_t bs = five ? 176 : 144;
     __m512 acc = _mm512_setzero_ps();
     for (int b = 0; b < cols / 256; ++b) {
+        if (pf) {
+            const char *pp = (const char *)w + (size_t)b * bs + pf;
+            _mm_prefetch(pp, _MM_HINT_T0);
+            _mm_prefetch(pp + 64, _MM_HINT_T0);
+            _mm_prefetch(pp + 128, _MM_HINT_T0);
+        }
         const float *f = S + 8 * b;
         for (int p = 0; p < 2; ++p) {
             /* 64 bytes: parts 4p (low 4 bits of the first 32 bytes), 4p + 1

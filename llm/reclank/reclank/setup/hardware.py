@@ -176,6 +176,13 @@ def _toolkits(m):
     try:
         from reclank.backends.cuda import build as cbuild
         m.toolkits = [(p, "%d.%d" % v) for p, v in cbuild.toolkits()]
+        # a prebuilt library of a GPU's arch (backends/libs.py) stands for a toolkit that builds it
+        for g in m.gpus:
+            arch = round(g.cc * 10) if g.cc else None
+            pre = arch and cbuild.prebuilt_dirs() and cbuild.find_prebuilt(cbuild.prebuilt_name(arch))
+            if pre:
+                m.toolkits.insert(0, ("a prebuilt sm_%d library, %s" % (arch, pre), "%d" % max(
+                    v for v, a in cbuild.MIN_ARCH.items() if arch >= a)))
     except Exception as e:
         m.notes.append("the CUDA toolkits are unknown (%s)" % e)
 

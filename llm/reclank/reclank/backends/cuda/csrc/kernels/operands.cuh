@@ -1,3 +1,5 @@
+/* The interface of operands.cu (build.py: each .cu a unit; rc_all.cuh has every interface). */
+#pragma once
 /* ---------- the operands ---------- */
 
 __device__ __forceinline__ int64_t di(const gp_rec *r, const int64_t *e, int k)
@@ -39,9 +41,12 @@ __device__ __forceinline__ float df(const gp_rec *r, const int64_t *e, int k)
  * graphs read the table at run time (rc_gpu_set_pool, recurrent/deltanet.cu). */
 #define KQH_WARM (1 << 24)
 #define GG_POOL_K 8
-__device__ const uint8_t *const *gg_pool_seg;   /* [3][gg_pool_nseg] */
-__device__ int gg_pool_nseg;
-__device__ size_t gg_pool_stride[3];
+static __device__ const uint8_t *const *gg_pool_seg;
+RC_SYM(gg_pool_seg);   /* [3][gg_pool_nseg] */
+static __device__ int gg_pool_nseg;
+RC_SYM(gg_pool_nseg);
+static __device__ size_t gg_pool_stride[3];
+RC_SYM(gg_pool_stride);
 
 /* the bytes of part of the block of slot (slot >= KQH_WARM) */
 __device__ __forceinline__ const uint8_t *pool_block(int slot, int part)
@@ -69,7 +74,8 @@ struct ko_tab {
     const float2 *hi, *lo;      /* (cos, sin), rd of each row */
     int rd, half, nhi;          /* the turned pairs, head_dim / 2, the rows of hi */
 };
-__device__ ko_tab g_ko;
+static __device__ ko_tab g_ko;
+RC_SYM(g_ko);
 
 __device__ __forceinline__ float2 ko_cs(int64_t p, int f)
 {
@@ -125,6 +131,7 @@ __device__ __forceinline__ void ko_i16x8(uint4 u, float sc, float *out)
 /* The sum of v over the block. All threads get the result. The block has at
  * most 1024 threads. */
 __device__ float block_sum(float v)
+#if defined(__CUDA_ARCH__)
 {
     __shared__ float part[32];
     for (int o = 16; o > 0; o >>= 1) {
@@ -143,6 +150,9 @@ __device__ float block_sum(float v)
     }
     return v;
 }
+#else
+;
+#endif
 
 /* The int8 x of the one-token products (k_kq_quant_x): 8 adjacent lanes
  * hold the 32 values of block bi, 4 values each (sub = the lane % 8). All
@@ -181,6 +191,7 @@ __device__ __forceinline__ void quant8_block(float4 v, bool live, size_t bi, int
 }
 
 __device__ float block_max(float v)
+#if defined(__CUDA_ARCH__)
 {
     __shared__ float part[32];
     for (int o = 16; o > 0; o >>= 1) {
@@ -199,3 +210,6 @@ __device__ float block_max(float v)
     }
     return v;
 }
+#else
+;
+#endif

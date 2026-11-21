@@ -40,6 +40,8 @@ import time
 
 import numpy as np
 
+from reclank.ir.opcodes import check_lib
+
 
 def gpus():
     """The GPUs that CUDA sees (CUDA_VISIBLE_DEVICES, PCI order), each a dict:
@@ -242,6 +244,7 @@ class ExpertDevice:
         primary = runtime.lib()
         path = _lib_copy(gpu["arch"], primary._name)
         lib = self.lib = ctypes.CDLL(path, mode=os.RTLD_NOW | getattr(os, "RTLD_LOCAL", 0))
+        check_lib(lib, "rc_gpu_table_version", path)
         vp, i, sz = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
         lib.rc_gpu_last_error.restype = ctypes.c_char_p
         lib.rc_gpu_ex_open.argtypes = [i, ctypes.POINTER(sz)]
@@ -352,6 +355,7 @@ class NmExpertDevice:
         primary = runtime.lib()
         path = _lib_copy(gpu["arch"], primary._name)
         lib = self.lib = ctypes.CDLL(path, mode=os.RTLD_NOW | getattr(os, "RTLD_LOCAL", 0))
+        check_lib(lib, "rc_gpu_table_version", path)
         vp, i, sz = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
         lib.rc_gpu_last_error.restype = ctypes.c_char_p
         lib.rc_gpu_ex_open.argtypes = [i, ctypes.POINTER(sz)]
@@ -514,6 +518,7 @@ class QwenExpertDevice:
         primary = runtime.lib()
         path = _lib_copy(gpu["arch"], primary._name)
         lib = self.lib = ctypes.CDLL(path, mode=os.RTLD_NOW | getattr(os, "RTLD_LOCAL", 0))
+        check_lib(lib, "rc_gpu_table_version", path)
         vp, i, sz = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
         lib.rc_gpu_last_error.restype = ctypes.c_char_p
         lib.rc_gpu_ex_open.argtypes = [i, ctypes.POINTER(sz)]

@@ -123,8 +123,19 @@ def main():
                 line += ", the bits of bfloat16 (tensor cores): %s" % same
                 good &= same
             if 2 <= t <= 8:
-                alone = np.concatenate([run_linear([(b12, 57, rows, cols)], x[j:j + 1], mirror)[0]
-                                        for j in range(t)])
+                # One token on a matrix of at most 4096 x 4096 runs on the CUDA cores
+                # (k_kq_linear_bf12, 66a014f: Super's latent projections 18.2 -> 13.6 us), the
+                # groups on the tensor cores (bt): a verify token's bits are not those of a token
+                # alone there, by the owner's choice (2026-11-20). Each token of the group is then
+                # checked against itself in another group (with the next token, first): the bits
+                # of a verify group do not depend on its length or the token's place in it.
+                pairs = rows <= 4096 and cols <= 4096
+                if pairs:
+                    alone = np.concatenate([run_linear([(b12, 57, rows, cols)], x[[j, (j + 1) % t]],
+                                                       mirror)[0][:1] for j in range(t)])
+                else:
+                    alone = np.concatenate([run_linear([(b12, 57, rows, cols)], x[j:j + 1], mirror)[0]
+                                            for j in range(t)])
                 same = np.array_equal(g12, alone)
                 # GP_KQ_MULTI against itself for each token (a step merges
                 # the products of one x too; a long row is not split there)
@@ -133,7 +144,8 @@ def main():
                 m1 = [run_linear(two, x[j:j + 1], mirror, multi=True) for j in range(t)]
                 same_m = all(np.array_equal(m2[k], np.concatenate([m[k] for m in m1]))
                              for k in range(2))
-                line += ", the bits of each token alone: %s, GP_KQ_MULTI: %s" % (same, same_m)
+                line += ", the bits of each token %s: %s, GP_KQ_MULTI: %s" % (
+                    "in another group" if pairs else "alone", same, same_m)
                 good &= same and same_m
             print(line + ("" if good else "  FAIL"), flush=True)
             ok &= good

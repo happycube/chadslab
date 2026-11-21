@@ -447,6 +447,9 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(prompt, str):
             prompt = str(prompt)
         prompt_ids = self.server.backend.completion_ids(prompt)
+        if hasattr(prompt_ids, "options"):
+            # an engine that reads fields of the request (Nemotron-Labs-Sigma: diffusion_steps)
+            prompt_ids.options = req
         self._run(req, prompt_ids, chat=False)
 
     def _turn(self, backend, prompt_ids, out, raw, parsed, content, calls, finish):

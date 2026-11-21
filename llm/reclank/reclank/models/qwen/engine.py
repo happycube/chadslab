@@ -483,8 +483,8 @@ class QwenEngine(Engine):
             logits = yield from self._prompt_co(ids, pos, media)
             return logits, np.zeros(1, np.float32)
         kw = {"media": media} if media else {}
-        # (Qwen3.8-Flash: its hyper-connection streams; the models of QwenGPU: one)
-        hidden = self.dev.cfg.hidden_size * getattr(self.dev.cfg, "hc_count", 1)
+        # (Qwen3.8-Flash: its hyper-connection streams; the models of QwenGPU: one; Hy4GPU: the head's input)
+        hidden = getattr(self.dev, "mtp_width", 0) or self.dev.cfg.hidden_size * getattr(self.dev.cfg, "hc_count", 1)
         h0 = self.h_end if (pos > 0 and self.h_end is not None) else np.zeros(hidden, np.float32)
         logits = None
         step = LANE_PART if self.coop else 4096

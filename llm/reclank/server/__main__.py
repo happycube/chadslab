@@ -1,7 +1,7 @@
 """The server of reclank: python -m server --model PATH [options] (see
 server/options.py). The family of the model comes from the file (the GGUF
 general.architecture): Gemma 4, DiffusionGemma (its BF12 GGUF), Qwen3.6, or Qwen3.8; or of a
-checkpoint directory (its config.json): DeepSeek V4.1 Flash."""
+checkpoint directory (its config.json): DeepSeek V4.1 Flash, Nemotron-Labs-Sigma."""
 from __future__ import annotations
 
 import os
@@ -15,7 +15,7 @@ from server.backend import Backend  # noqa: E402
 from server.options import parser  # noqa: E402
 from server.worker import ModelWorker  # noqa: E402
 
-FAMILIES = ("dgemma", "gemma4", "qwen", "deepseek41", "nemotron")
+FAMILIES = ("dgemma", "gemma4", "hy4", "inkling2", "qwen", "deepseek41", "nemotron", "sigma")
 
 
 def family_module(name):
@@ -27,6 +27,12 @@ def family_module(name):
         from reclank.models.nemotron import engine
     elif name == "dgemma":
         from reclank.models.dgemma import engine
+    elif name == "sigma":
+        from reclank.models.sigma import engine
+    elif name == "hy4":
+        from reclank.models.hy4 import engine
+    elif name == "inkling2":
+        from reclank.models.inkling2 import engine
     else:
         from reclank.models.qwen import engine
     return engine

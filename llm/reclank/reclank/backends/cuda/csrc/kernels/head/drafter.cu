@@ -1,3 +1,4 @@
+#include "rc_all.cuh"
 /* ---------- the MTP drafter (reclank/backends/cuda/runtime.py, GPUDrafter) ----------
  * GP_F32_LINEAR: x, w, out, rows, cols. A float32 matrix on one row: one
  * warp for each row.
@@ -264,6 +265,119 @@ __global__ void k_embed_q4_rows(const uint8_t *table, const int *tok, float *out
         o[c] = ((float)(q - 8) * d) * scale;
     }
 }
+
+/* k_embed_bf12_rows: the rows tok (device ints, -1 for zeros) of a KQ_BF12 token table (a BF12 file of
+ * scripts/convert_gemma4_bf12.py), times scale, into out: a block a row, a thread 16 values a turn
+ * (kq_bf12_bits). The values of the CPU's kq_rows times scale. */
+__global__ void k_embed_bf12_rows(const uint8_t *table, const int *tok, float *out, int cols, float scale)
+{
+    PDL_START();
+    int t = tok[blockIdx.x];
+    float *o = out + (size_t)blockIdx.x * cols;
+    if (t < 0) {
+        for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+            o[c] = 0.f;
+        }
+        return;
+    }
+    const uint8_t *row = table + (size_t)t * kq_row_bytes(KQ_BF12, cols);
+    for (int c = 16 * threadIdx.x; c < cols; c += 16 * blockDim.x) {
+        uint32_t b[16];
+        kq_bf12_bits<16>(row, cols, c, b);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            o[c + i] = __uint_as_float(b[i] << 16) * scale;
+        }
+    }
+}
+
+/* The output head of a KQ_BF12 matrix w (the tied token table of a BF12 file): out (nx x rows) = x w^T
+ * with the soft cap (cap > 0: cap tanh(v / cap)), as k_q4_head. A warp does R rows, each token's 16
+ * values of x loaded once for them, the loop of k_kq_linear_bf12_r; each row and token gets the same
+ * operations in the same order for any nx (a verify group's rows have the bits of a step's). */
+template <int NT, int R>
+__global__ void __launch_bounds__(32 * KQ_RPB, 1) k_bf12_head(const uint8_t *w, const float *x, float *out,
+                                                             int rows, int cols, float cap, int nx)
+{
+    PDL_START();
+    int row0 = (blockIdx.x * KQ_RPB + threadIdx.x / 32) * R;
+    if (row0 >= rows) {
+        return;
+    }
+    const size_t rb = kq_row_bytes(KQ_BF12, cols);
+    int lane = threadIdx.x % 32, h = lane & 1;
+    float sum[R][NT];
+    #pragma unroll
+    for (int q = 0; q < R; ++q) {
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            sum[q][j] = 0.f;
+        }
+    }
+    const uint8_t *wr[R];
+    #pragma unroll
+    for (int q = 0; q < R; ++q) {
+        wr[q] = w + (size_t)(row0 + q < rows ? row0 + q : row0) * rb;
+    }
+    for (int c = 16 * lane; c < cols; c += 512) {
+        uint4 L[R], H[R];
+        int E[R];
+        #pragma unroll
+        for (int q = 0; q < R; ++q) {
+            L[q] = *(const uint4 *)(wr[q] + c);
+            H[q] = *(const uint4 *)(wr[q] + cols + 16 * (c >> 5));
+            E[q] = wr[q][cols + cols / 2 + (c >> 5)];
+        }
+        float wv[R][16];
+        #pragma unroll
+        for (int q = 0; q < R; ++q) {
+            uint32_t pw[8];
+            kq_bf12_dec16(L[q], H[q], E[q], h, pw);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                wv[q][2 * i] = __uint_as_float(pw[i] << 16);
+                wv[q][2 * i + 1] = __uint_as_float(pw[i] & 0xffff0000u);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            if (j < nx) {
+                const float4 *x4 = (const float4 *)(x + (size_t)j * cols + c);
+                float4 a[4] = {x4[0], x4[1], x4[2], x4[3]};
+                #pragma unroll
+                for (int q = 0; q < R; ++q) {
+                    float sv = sum[q][j];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        sv = fmaf(wv[q][4 * i], a[i].x, sv);
+                        sv = fmaf(wv[q][4 * i + 1], a[i].y, sv);
+                        sv = fmaf(wv[q][4 * i + 2], a[i].z, sv);
+                        sv = fmaf(wv[q][4 * i + 3], a[i].w, sv);
+                    }
+                    sum[q][j] = sv;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int q = 0; q < R; ++q) {
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            float v = sum[q][j];
+            for (int o = 16; o > 0; o >>= 1) {
+                v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+            }
+            if (lane == 0 && j < nx && row0 + q < rows) {
+                out[(size_t)j * rows + row0 + q] = cap > 0.f ? cap * tanhf(v / cap) : v;
+            }
+        }
+    }
+}
+template __global__ void k_bf12_head<1, 4>(const uint8_t *, const float *, float *, int, int, float, int);
+template __global__ void k_bf12_head<2, 4>(const uint8_t *, const float *, float *, int, int, float, int);
+template __global__ void k_bf12_head<4, 4>(const uint8_t *, const float *, float *, int, int, float, int);
+template __global__ void k_bf12_head<8, 4>(const uint8_t *, const float *, float *, int, int, float, int);
+template __global__ void k_bf12_head<16, 2>(const uint8_t *, const float *, float *, int, int, float, int);
 
 /* The best token of each row of x (rows of vocab values), as k_argmax: at an
  * equal value the lower index wins, as np.argmax. A block for each row. The

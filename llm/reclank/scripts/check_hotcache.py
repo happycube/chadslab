@@ -41,6 +41,10 @@ def _cache(z):
     hc.decay, hc.admit, hc.max_ins = float(z["decay"]), int(z["admit"]), int(z["max_ins"])
     hc.run_mode = bool(z["run_mode"])
     hc.pending, hc.skipped, hc.copies = [], 0, 0
+    # no expert device (HotCache.__init__'s exclude, remote); the counts of the routes and pairs
+    hc.exclude = hc.remote = None
+    hc.routes = np.zeros(hc.score.shape, dtype=np.float32)
+    hc.pairs = hc.cpu_pairs = 0
     hc.got = []
     hc._start_copies = lambda items, changed: hc.got.append((list(items), sorted(changed)))
     return hc

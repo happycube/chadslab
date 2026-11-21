@@ -1,3 +1,4 @@
+#include "rc_all.cuh"
 /* ---------- the DeltaNet of a large group (no log): parallel forms ----------
  * k_gdn_heads runs one block for each value head (48 blocks) and three block
  * sums for each token: about 4 us a token, 1.25 s of a bf16 prompt of 8192
@@ -99,9 +100,7 @@ __global__ void __launch_bounds__(KD) k_gdn_prep(const gp_rec *r, const int64_t 
         }
     }
 }
-
-#define GDN_TC 32
-template <int KD, int GS, bool CH = false, int TC = GDN_TC>
+template <int KD, int GS, bool CH, int TC>
 __global__ void __launch_bounds__(128) k_gdn_scan(const gp_rec *r, const int64_t *e)
 {
     PDL_START();
@@ -210,12 +209,7 @@ __global__ void __launch_bounds__(KD) k_gdn_out(const gp_rec *r, const int64_t *
     float zg = (flags & 2) ? 1.f / (1.f + expf(-zv)) : qw_silu(zv);
     out[oi] = o * inv * DP(const float, 9)[c] * zg;
 }
-
-/* RECLANK_GPU_GDN_PAR: the threads of a column of the state in k_gdn_scan
- * for a group of at least GDN_PAR_MIN tokens with no log (4 or 8; 0 keeps
- * k_gdn_heads). */
-#define GDN_PAR_MIN 64
-static int gdn_par_on(void)
+int gdn_par_on(void)
 {
     static int on = -1;
     if (on < 0) {
@@ -297,8 +291,8 @@ __global__ void __launch_bounds__(KD) k_gdn_commit_heads(float *S, const float *
  * that no slot uses. The host sets the count of segments (enough for the
  * memory of the GPU); the table lives in device memory. */
 /* (KQH_WARM, GG_POOL_K and the table of the device: kernels/operands.cu) */
-static const uint8_t **gg_pool_tab;             /* the device table */
-static int gg_pool_cap;                          /* its segments */
+const uint8_t **gg_pool_tab;             /* the device table */
+int gg_pool_cap;                          /* its segments */
 
 /* tab: the host table of the pool (moe.c moe_pool_addr): the 3 strides, the
  * count n of segments, then 3 n segment addresses, part by part */
@@ -318,7 +312,7 @@ extern "C" int rc_gpu_set_pool(const int64_t *tab)
         }
         gg_pool_tab = d;
         gg_pool_cap = n;
-        if (cudaMemcpyToSymbol(gg_pool_seg, &d, sizeof(d)) != cudaSuccess) {
+        if (RC_TO_SYMBOL(gg_pool_seg, &d, sizeof(d)) != cudaSuccess) {
             return -1;
         }
     }
@@ -327,22 +321,15 @@ extern "C" int rc_gpu_set_pool(const int64_t *tab)
         return -1;
     }
     size_t st[3] = {(size_t)tab[0], (size_t)tab[1], (size_t)tab[2]};
-    if (cudaMemcpyToSymbol(gg_pool_nseg, &n, sizeof(n)) != cudaSuccess) {
+    if (RC_TO_SYMBOL(gg_pool_nseg, &n, sizeof(n)) != cudaSuccess) {
         return -1;
     }
-    return cudaMemcpyToSymbol(gg_pool_stride, st, sizeof(st)) == cudaSuccess ? 0 : -1;
+    return RC_TO_SYMBOL(gg_pool_stride, st, sizeof(st)) == cudaSuccess ? 0 : -1;
 }
-
-/* Fences (gpumm.GpuMem): rc_gpu_fence records an event on the stream of the
- * programs after the work queued so far (a run returns before the GPU is
- * done) and returns its number; rc_gpu_fence_done(n, wait) gives 1 when that
- * work is done (wait: wait for it), 0 if not yet, -1 on an error. The events
- * are a ring: a fence older than the ring is done. */
-#define GG_FENCES 4096
-static cudaEvent_t gg_fev[GG_FENCES];
-static int64_t gg_fseq;
-static int gg_fev_ep;           /* the epoch of the events */
-static int64_t gg_fev_base;     /* the fences of an older context: done (the reset waited for them) */
+cudaEvent_t gg_fev[GG_FENCES];
+int64_t gg_fseq;
+int gg_fev_ep;           /* the epoch of the events */
+int64_t gg_fev_base;     /* the fences of an older context: done (the reset waited for them) */
 
 extern "C" int64_t rc_gpu_fence(void)
 {
@@ -381,42 +368,7 @@ extern "C" int rc_gpu_pool_dims(int *k)
     return 0;
 }
 
-/* The bytes of slot of part (0 gate, 1 up, 2 down; per: the bytes of one
- * expert of that part): the store of the layer (operands 4, 5, 6), or a
- * block of the pool. */
-__device__ __forceinline__ const uint8_t *kqh_wslot(const gp_rec *r, const int64_t *e, int slot,
-                                                    int part, size_t per)
-{
-    if (slot >= KQH_WARM) {
-        return pool_block(slot, part);
-    }
-    return DP(const uint8_t, 4 + part) + (size_t)slot * per;
-}
-
-__device__ __forceinline__ int kqh_slot(const gp_rec *r, const int64_t *e, int j)
-{
-    int tk = DI(16) * DI(11);
-    /* the shared expert: none when its gate matrix (operand 17) is null (LFM2) */
-    return j >= tk ? (DP(const uint8_t, 17) != NULL ? 0 : -1) : DP(const int, 3)[DP(const int, 2)[j]];
-}
-
-/* Operands 22 and 23 (or none): zc (the flags of the pairs that read the
- * pinned copy of the experts in host memory, GP_HOT_SPLIT), and a table of
- * the device addresses of the gate, up, and down experts of the copy
- * (mapped: the GPU reads them over PCIe). */
-__device__ __forceinline__ int kqh_zc(const gp_rec *r, const int64_t *e, int j)
-{
-    return r->tag[22] != GP_T_NONE && j < DI(16) * DI(11) && DP(const int, 22)[j] != 0;
-}
-
-/* A pair that the GPU computes: a hot expert, the shared expert, or a cold
- * expert of the copy (kqh_zc). */
-__device__ __forceinline__ int kqh_on(const gp_rec *r, const int64_t *e, int j)
-{
-    return kqh_slot(r, e, j) >= 0 || kqh_zc(r, e, j);
-}
-
-__global__ void k_kqh_gu(const gp_rec *r, const int64_t *e, int jofs = 0)
+__global__ void k_kqh_gu(const gp_rec *r, const int64_t *e, int jofs)
 {
     PDL_START();
     int j = blockIdx.y + jofs, slot = kqh_slot(r, e, j), up = blockIdx.z;
@@ -460,7 +412,7 @@ __global__ void k_kqh_gu(const gp_rec *r, const int64_t *e, int jofs = 0)
  * rotates their x); 2, GLM-5.3: the SwiGLU clamped, silu(min(g, 10))
  * clamp(u, -10, 10), as act bit 512 of the CPU (the experts and the shared
  * expert). */
-static int gg_moe_rot = 0;
+int gg_moe_rot = 0;
 
 extern "C" void rc_gpu_set_moe_rot(int on)
 {
@@ -472,6 +424,12 @@ extern "C" void rc_gpu_set_moe_clamp(int on)
     gg_moe_rot = (gg_moe_rot & ~2) | (on ? 2 : 0);
 }
 
+/* 16: Inkling 2's act, softcap(g, 4) sigmoid(g) softcap(u, 25) (moe_act) */
+extern "C" void rc_gpu_set_moe_inkling(int on)
+{
+    gg_moe_rot = (gg_moe_rot & ~16) | (on ? 16 : 0);
+}
+
 /* 4: the contract of FP4-Local (docs/FP4LOCAL_PLAN.md, b12x's W4A16): the KQ_NVX hot experts on
  * float32 x (bfloat16 values: BF16_ROUND before the MoE), the act kq_b12x_act, each pair's down
  * row y = bf16(bf16(D2) bf16(w g)) (k_kqh_nvx), and the combine of the rows as they are, bf16(sum),
@@ -481,44 +439,6 @@ extern "C" void rc_gpu_set_moe_contract(int on)
     /* on: bit 0 the A16 contract of steps and verify groups (4), bit 1 the A4 contract of the prompt
      * groups (8: GP_KQ_GROUP_MOE, kernels/moe/b12x.cu) */
     gg_moe_rot = (gg_moe_rot & ~12) | ((on & 1) ? 4 : 0) | ((on & 2) ? 8 : 0);
-}
-
-__device__ __forceinline__ float rc_bf16r(float v)
-{
-    unsigned u = __float_as_uint(v);
-    return __uint_as_float((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
-}
-
-__device__ __forceinline__ float moe_b12x_act(float g, float u)
-{
-    g = rc_bf16r(g);
-    u = rc_bf16r(u);
-    /* the operations of kq_b12x_act of the CPU (rc_dexp, IEEE products): the same bits */
-    return rc_bf16r(__fmul_rn(rc_bf16r(__fmul_rn(g, __frcp_rn(__fadd_rn(1.f, rc_dexp(-g))))), u));
-}
-
-/* the contract's MoE output from the routed sum acc (of the y rows) and the shared expert's down
- * row s with its gate logit sl (has: there is one) */
-__device__ __forceinline__ float moe_b12x_out(float acc, int has, float sl, float s)
-{
-    float routed = rc_bf16r(acc);
-    if (!has) {
-        return routed;
-    }
-    float sg = rc_bf16r(__frcp_rn(1.f + expf(-rc_bf16r(sl))));
-    return rc_bf16r(routed + rc_bf16r(sg * rc_bf16r(s)));
-}
-
-__device__ __forceinline__ float moe_act(float g, float u, int act)
-{
-    if (act & 4) {
-        return moe_b12x_act(g, u);
-    }
-    if (act & 2) {
-        g = fminf(g, 10.f);
-        u = fminf(fmaxf(u, -10.f), 10.f);
-    }
-    return qw_silu(g) * u;
 }
 
 /* rot: the bits of gg_moe_rot: 1, the act rotated in each 32 values (a warp
@@ -541,7 +461,7 @@ __global__ void k_kqh_act(const gp_rec *r, const int64_t *e, int rot)
     }
 }
 
-__global__ void k_kqh_dn(const gp_rec *r, const int64_t *e, int jofs = 0)
+__global__ void k_kqh_dn(const gp_rec *r, const int64_t *e, int jofs)
 {
     PDL_START();
     int j = blockIdx.y + jofs, slot = kqh_slot(r, e, j);
@@ -576,17 +496,6 @@ __global__ void k_kqh_dn(const gp_rec *r, const int64_t *e, int jofs = 0)
         DP(float, 9)[(size_t)j * hidden + row] = v;
     }
 }
-
-/* The routed pairs (j < t top_k) of GP_KQ_HOT_MOE with Q4_K or Q5_K experts
- * of NB blocks a row (gate and up: blockIdx.z; DN: down): a warp does
- * KQH_K_R rows of the expert with x of each lane in registers (the 8 values
- * of each block it reads in kq_row_part, and their sums), loaded once, in
- * place of a warp a row that reads all of x for each row (8 KB of x for the
- * 1.15 KB of a Q4_K row of 2048). STAGE: the rows of the warp first go to
- * shared memory with 16-byte loads (when they are 16-byte aligned). Each
- * row has the operations of kq_row (the same bits). Qwen3.6 on the GTX 1070,
- * 12 pairs a layer: gate or up 125 -> 86 us, down (STAGE) 158 -> 64 us. */
-#define KQH_K_R 4
 template <int FIVE, int NB, int DN, int STAGE>
 __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK) k_kqh_k(const gp_rec *r, const int64_t *e)
 {
@@ -665,19 +574,6 @@ __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK) k_kqh_k(const gp_rec *r, 
             out[row0 + rr] = sum;
         }
     }
-}
-
-/* The float of byte K of v (each byte an integer < 2^23: exact) without an I2F (a quarter rate on Maxwell,
- * and a wait on its result): 0x4B0000vv less 2^23 */
-template <int K>
-__device__ __forceinline__ float kq_fbyte(uint32_t v)
-{
-    return __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7440 | K)) - 8388608.f;
-}
-
-__device__ __forceinline__ float kq_dot4f(uint32_t q, float4 x)
-{
-    return kq_fbyte<0>(q) * x.x + kq_fbyte<1>(q) * x.y + kq_fbyte<2>(q) * x.z + kq_fbyte<3>(q) * x.w;
 }
 
 /* k_kqh_k on GPUs without dp4a (Maxwell; the float x): the operations of each lane and the sums of k_kqh_k (the
@@ -803,7 +699,7 @@ __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK, 4) k_kqh_kf(const gp_rec 
 
 /* RECLANK_GPU_KQH_K (1): k_kqh_k for the routed pairs of Q4_K and Q5_K experts
  * whose rows are 2, 4, 8, or 16 blocks; 0 keeps k_kqh_gu and k_kqh_dn (a test). */
-static int kqh_k_ok(int type, int cols)
+int kqh_k_ok(int type, int cols)
 {
     static int on = -1;
     if (on < 0) {
@@ -820,7 +716,7 @@ static int kqh_k_ok(int type, int cols)
  * k_kqh_kf (gate and up 2 rows a warp, down 4 with x in registers when its
  * rows are at most 4 blocks, else 2) without dp4a, and with RECLANK_GPU_KQH_KF
  * (1) on the others */
-static void kqh_k_launch(const gp_rec *dr, const int64_t *denv, int type, int cols, int dn, unsigned tk,
+void kqh_k_launch(const gp_rec *dr, const int64_t *denv, int type, int cols, int dn, unsigned tk,
                          int64_t rows, cudaStream_t s)
 {
     static int kf = -1;
@@ -870,7 +766,7 @@ static void kqh_k_launch(const gp_rec *dr, const int64_t *denv, int type, int co
  * for each whole group (k_kqh_gu) a step had about 250 KB of loads in
  * flight: 166 GB/s, 72 us for the gate and up of a layer. */
 template <int KS>
-__global__ void __launch_bounds__(32 * KS) k_kqh_nvx(const gp_rec *r, const int64_t *e, int dn, int ct = 0)
+__global__ void __launch_bounds__(32 * KS) k_kqh_nvx(const gp_rec *r, const int64_t *e, int dn, int ct)
 {
     PDL_START();
     __shared__ float red[KS][16];
@@ -943,15 +839,6 @@ __global__ void __launch_bounds__(32 * KS) k_kqh_nvx(const gp_rec *r, const int6
         }
     }
 }
-
-/* The KQ_NVX experts of GP_KQ_HOT_MOE with FP4-Local's A16 contract (gg_moe_rot 4), with the operations
- * of the CPU's kq_nvx_rows_f in their order, so a hot and a cold expert give the same bits: for each
- * row and half block of 16 columns four float32 sums a_u (fma over the 4 steps, w = the E2M1 value),
- * t = (a0 + a1) + (a2 + a3) (the threads, into shared memory), then a thread for each row f = fma(t,
- * s 2^-8, f) over the halves in order, f 256 g (gate, up) or the pair's y = bf16(bf16(f 256) bf16(w g))
- * (down). x: the float rows (bfloat16 values). */
-#define KQH_CT_NH 320       /* the most halves of a row (5120 columns) */
-#define KQH_CT_T 256        /* (the threads of a block: the loads of more tasks in flight) */
 __global__ void __launch_bounds__(KQH_CT_T) k_kqh_nvx_ct(const gp_rec *r, const int64_t *e, int dn)
 {
     PDL_START();
@@ -1026,19 +913,6 @@ __global__ void __launch_bounds__(KQH_CT_T) k_kqh_nvx_ct(const gp_rec *r, const 
         }
     }
 }
-
-/* The KQ_NVX experts of GP_KQ_HOT_MOE on int8 x (xq, xs of kt_quant), or
- * int16 x as two int8 planes (X2: xq the high plane, xl the low one, xs of
- * kt_quant_x2), with the operations of the CPU (kq_nvx_rows): for each block
- * of 32 columns the exact sums a0, a1 of each half (the codes as twice
- * their values, int8, by dp4a; X2: 128 hi + lo), p = a1 s1 + a0 s0 (one
- * fma), then for each row f = fma(p, xs, f) over the blocks in their order,
- * and f 128 g. The warps take the blocks as k_kqh_nvx; each p goes to
- * shared memory, and one thread for each row adds them in order. The bits
- * of the CPU, for a token alone and in a group (scripts/check_nvx_hot.py).
- * RECLANK_GPU_KQH_X chooses (x2, the default, as RECLANK_MOE_X16 of the CPU;
- * i8; f32: k_kqh_nvx, float32 x, not the bits of the CPU). */
-#define KQH_NVX_NB 128      /* the most blocks of 32 columns (4096 columns) */
 template <int KS, bool X2>
 __global__ void __launch_bounds__(32 * KS) k_kqh_nvx_q(const gp_rec *r, const int64_t *e, int dn,
                                                        const int8_t *xq, const int8_t *xl, const float *xs)
@@ -1120,7 +994,7 @@ __global__ void __launch_bounds__(32 * KS) k_kqh_nvx_q(const gp_rec *r, const in
     }
 }
 
-static int kqh_nvx_on(void)
+int kqh_nvx_on(void)
 {
     static int on = -1;
     if (on < 0) {
@@ -1130,7 +1004,7 @@ static int kqh_nvx_on(void)
     return on;
 }
 
-__global__ void k_kqh_sum(const gp_rec *r, const int64_t *e, int ct = 0)
+__global__ void k_kqh_sum(const gp_rec *r, const int64_t *e, int ct)
 {
     PDL_START();
     int c = blockIdx.x * blockDim.x + threadIdx.x, tok = blockIdx.y;
@@ -1158,8 +1032,6 @@ __global__ void k_kqh_sum(const gp_rec *r, const int64_t *e, int ct = 0)
     }
     DP(float, 10)[(size_t)tok * hidden + c] = acc;
 }
-
-#define KQH_TOPK_MAX 16      /* the most experts of a token (k_moe_combine) */
 /* GP_MOE_COMBINE: val, idx, slots, zc, de, rows, out, k, hidden, t, slog,
  * cold. The output of the experts of t tokens in the order of the router,
  * wherever each one ran: slot s of token j (pair p = j k + s) adds val[p]
@@ -1241,3 +1113,18 @@ __global__ void k_add_rms(const gp_rec *r, const int64_t *e)
         h[i] = x[i] * s * w[i];
     }
 }
+
+/* The forms of this unit's template kernels that other units launch (build.py --instances). */
+template __global__ void k_gdn_commit_heads<128>(float*, float const*, int, int, unsigned long, int);
+template __global__ void k_gdn_out<128>(gp_rec const*, long const*);
+template __global__ void k_gdn_prep<128>(gp_rec const*, long const*);
+template __global__ void k_gdn_scan<128, 4, false, 32>(gp_rec const*, long const*);
+template __global__ void k_gdn_scan<128, 4, true, 16>(gp_rec const*, long const*);
+template __global__ void k_gdn_scan<128, 8, false, 32>(gp_rec const*, long const*);
+template __global__ void k_gdn_scan<128, 8, true, 16>(gp_rec const*, long const*);
+template __global__ void k_kqh_nvx<4>(gp_rec const*, long const*, int, int);
+template __global__ void k_kqh_nvx<8>(gp_rec const*, long const*, int, int);
+template __global__ void k_kqh_nvx_q<4, false>(gp_rec const*, long const*, int, signed char const*, signed char const*, float const*);
+template __global__ void k_kqh_nvx_q<4, true>(gp_rec const*, long const*, int, signed char const*, signed char const*, float const*);
+template __global__ void k_kqh_nvx_q<8, false>(gp_rec const*, long const*, int, signed char const*, signed char const*, float const*);
+template __global__ void k_kqh_nvx_q<8, true>(gp_rec const*, long const*, int, signed char const*, signed char const*, float const*);

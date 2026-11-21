@@ -36,7 +36,8 @@ def check_tables():
     cpu = sorted(glob.glob(os.path.join(ROOT, "reclank", "backends", "cpu", "csrc", "**", "*.c"),
                            recursive=True))
     gpu = sorted(glob.glob(os.path.join(ROOT, "reclank", "backends", "cuda", "csrc", "**", "*.cu"),
-                           recursive=True))
+                           recursive=True) +
+                 glob.glob(os.path.join(ROOT, "reclank", "backends", "cuda", "csrc", "**", "*.cuh"), recursive=True))
     for name, paths in (("the CPU library", cpu), ("the CUDA library", gpu)):
         text = "".join(open(p, encoding="utf-8").read() for p in paths)
         inc = '#include "tq6_tables.h"' in text

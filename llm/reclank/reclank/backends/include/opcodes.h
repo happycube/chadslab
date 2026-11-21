@@ -7,6 +7,8 @@
 
 #define GP_NARG 24
 #define GP_MAGIC 0x4750524F47303031LL   /* "GPROG001" */
+/* the version of this table (opcodes.table_version): each library gives it, Python checks it at the load */
+#define GP_TABLE_VERSION 0x7D9F291078D9512ALL
 
 typedef struct {
     int32_t op;
@@ -17,8 +19,9 @@ typedef struct {
 
 enum { GP_T_NONE = 0, GP_T_INT = 1, GP_T_F32 = 2, GP_T_SLOT = 3 };
 
-/* the flags of a record: the first of a layer (its index + 1 from GP_F_LAYER_SHIFT), the first after the layers */
-enum { GP_F_LAYER = 1, GP_F_LAYER_END = 2, GP_F_LAYER_SHIFT = 8 };
+/* the flags of a record: the first of a layer (its index + 1 from GP_F_LAYER_SHIFT), the first after the layers;
+ * a record on the branch beside the stream, the record that waits for the branch */
+enum { GP_F_LAYER = 1, GP_F_LAYER_END = 2, GP_F_LAYER_SHIFT = 8, GP_F_SIDE = 4, GP_F_JOIN = 16 };
 
 enum {
     GP_S_MOV           =   1,   /* cpu+gpu a slot gets a value */
@@ -257,7 +260,28 @@ enum {
     GP_DG_ATTN         = 334,   /* gpu     t queries over rows of a layer's cache, query i the rows [lo[i], hi[i]), GQA, scale 1, float32 */
     GP_DG_MOE          = 336,   /* gpu     the routed experts of a layer on the GPU: BF12 rows, float32 products; the pairs sorted by expert, act = gelu(gate) up, de, the sum of each token over its slots */
     GP_DG_SPLIT        = 337,   /* gpu     the CPU's ids of a layer's pairs: the expert, or -1 for an expert the GPU holds (its slot in map) */
-    GP_DG_SAMPLE       = 335,   /* gpu     per row of logits: the temperature, the end-token ban, the entropy, the argmax, an inverse-CDF sample; the processed logits kept, their softmax out */
+    GP_DG_SAMPLE       = 335,   /* cpu+gpu per row of logits: the temperature, the end-token ban, the entropy, the argmax, an inverse-CDF sample; the processed logits kept, their softmax out */
+    GP_SG_MEAN         = 381,   /* cpu+gpu per row of probabilities: their sum times the rows of a table of 16 values (the estimate of the clean latent), by parts of the vocabulary added in order */
+    GP_HY_HC_PRE       = 382,   /* gpu     the input of a sublayer from 4 streams: the mixes of the normed streams, the pre and post gates, the pre sum, its RMS norm */
+    GP_HY_HC_POST      = 383,   /* gpu     each stream += its post gate times y */
+    GP_HY_KV           = 384,   /* gpu     the latent (RMS norm) and the rope key of each token into the float16 cache */
+    GP_HY_ATTN         = 385,   /* gpu     the absorbed MLA over the cache: keys of 512 + 64 rope, values the 512 latent, a sink a head, a window, causal, or the indexer's keys */
+    GP_Q8_GLINEAR      = 386,   /* gpu     x times a Q8_0 matrix in groups (block diagonal: the k_b and v_b of each head), x of any strides */
+    GP_HY_ENGRAM_ROWS  = 387,   /* gpu     the E4M3 rows of Engram: their values, the RMS norm, times the lookup norm */
+    GP_HY_ENGRAM       = 388,   /* gpu     the gates of Engram's keys and its value into the streams */
+    GP_HY_IDX_POOL     = 389,   /* gpu     the indexer's value and gate rows into their cache, and the pooled key of each group of 4 the run completes */
+    GP_HY_IDX_SCORE    = 390,   /* gpu     the indexer's score of each pool a query sees: the sum over the heads of relu(q . pool) weight */
+    GP_HY_EXPAND       = 391,   /* gpu     the positions of the chosen pools, then the query's own group up to it */
+    GP_INK_ATTN_RES    = 392,   /* gpu     the block attention residual: a softmax over the RMS-normalized block states and the partial with 1 to 4 learned queries */
+    GP_INK_RMSCAT      = 393,   /* gpu     [rms(h), rms(m)] of each row (no weight): a message gate's input */
+    GP_INK_GATE_MIX    = 394,   /* gpu     (1 - tanh f) h + tanh(g) m */
+    GP_INK_QR          = 395,   /* gpu     the queries and relative states of each head: times the scale, L2-clipped, times the log scale of the position (full layers) */
+    GP_INK_CONV        = 396,   /* gpu     the causal depthwise conv of kernel 4 with its state (static taps, or per-token taps of each head), the residual, a head's L2 clip or RMS norm, to rows or the cache */
+    GP_INK_ATTN        = 397,   /* gpu     attention over a visit's float32 cache with a relative bias of each token (its states times the profiles by distance), a sink logit of each token and head, a window, GQA */
+    GP_INK_MIXNORM     = 398,   /* gpu     the drafter's context or f_rnn: rmsnorm of the taps mixed by alpha, times w, to rows or a ring */
+    GP_INK_DPREP       = 399,   /* gpu     the drafter's head norm and NEOX rope of q or k (or none, v), to rows or a visit's float16 cache */
+    GP_INK_RNN         = 400,   /* gpu     the drafter's Markov cell: the state's gate and candidate, the latent */
+    GP_INK_CONV_STATE  = 401,   /* gpu     the commit of a verify group's conv state: the last 3 inputs after its first n rows */
     GP_ENC_BF16_PACK   = 338,   /* gpu     float32 values to bfloat16, or float16 (saturated), as uint16: k_enc_conv_tc's rounding of x */
     GP_ENC_I16_PACK    = 339,   /* gpu     float32 rows to I16 rows: groups of 64 as int16 (two int8) with a scale each, k_enc_conv_i16's quantization of x */
     GP_ENC_ATTN_BLOCKS = 370,   /* cpu+gpu block-sparse attention: each block of 128 queries of a head over its list of blocks of 128 keys, float32 (K, V float32 or float16 on the GPU), scale 1 */
@@ -325,8 +349,14 @@ static inline int gp_op_known(int op)
     case GP_ENC_RIFE_OUT: case GP_ENC_UNPACK_U8P: case GP_ENC_PACK_U8C:
     case GP_ENC_RESAMPLE_U8: case GP_ENC_THUMB_U8: case GP_NM_TAKE: case GP_NM_PULL:
     case GP_NM_STAGED: case GP_ENC_CONV3: case GP_DG_KV_PUT: case GP_DG_ATTN:
-    case GP_DG_MOE: case GP_DG_SPLIT: case GP_DG_SAMPLE: case GP_ENC_BF16_PACK:
-    case GP_ENC_I16_PACK: case GP_ENC_ATTN_BLOCKS: case GP_ENC_BLOCK_MASK:
+    case GP_DG_MOE: case GP_DG_SPLIT: case GP_DG_SAMPLE: case GP_SG_MEAN:
+    case GP_HY_HC_PRE: case GP_HY_HC_POST: case GP_HY_KV: case GP_HY_ATTN:
+    case GP_Q8_GLINEAR: case GP_HY_ENGRAM_ROWS: case GP_HY_ENGRAM: case GP_HY_IDX_POOL:
+    case GP_HY_IDX_SCORE: case GP_HY_EXPAND: case GP_INK_ATTN_RES: case GP_INK_RMSCAT:
+    case GP_INK_GATE_MIX: case GP_INK_QR: case GP_INK_CONV: case GP_INK_ATTN:
+    case GP_INK_MIXNORM: case GP_INK_DPREP: case GP_INK_RNN: case GP_INK_CONV_STATE:
+    case GP_ENC_BF16_PACK: case GP_ENC_I16_PACK: case GP_ENC_ATTN_BLOCKS:
+    case GP_ENC_BLOCK_MASK:
         return 1;
     default:
         return 0;
