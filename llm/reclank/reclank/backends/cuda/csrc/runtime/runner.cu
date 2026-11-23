@@ -323,13 +323,17 @@ static int bf12_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks)
 }
 
 /* The most rows of a small group (a verify's) that Inkling's fused records take (k_ink_resn, k_ink_mixn, k_ink_router,
- * k_ink_chain's records apart): RECLANK_GPU_INK_RESN_T (1 .. INK_RN_MAXT; 1: steps only), default INK_RN_MAXT */
+ * k_ink_chain's records apart): RECLANK_GPU_INK_RESN_T (1 .. INK_RN_MAXT; 1: steps only), default INK_RN_MAXT, and 1
+ * without the tensor cores: on the P6000 a verify group of 4 with them had its rows 1 .. 3 off by 10-15 in the
+ * logits (k_ink_resn's rows; two of its launches of the group together, neither alone; not found: no overlap of
+ * its outputs and inputs, no race (RECLANK_GPU_SYNC_CHECK), compute-sanitizer clean), so the greedy drafts of 3 left
+ * the plain decode's text; by the records' own kernels every row is a step's to ~0.05, the round ~1 ms longer */
 static int ink_tmax(void)
 {
     static int tmax = -1;
     if (tmax < 0) {
         const char *v = getenv("RECLANK_GPU_INK_RESN_T");
-        tmax = v && atoi(v) >= 1 && atoi(v) <= INK_RN_MAXT ? atoi(v) : INK_RN_MAXT;
+        tmax = v && atoi(v) >= 1 && atoi(v) <= INK_RN_MAXT ? atoi(v) : (gg_caps.tc ? INK_RN_MAXT : 1);
     }
     return tmax;
 }
@@ -816,7 +820,10 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
             /* a step's (or a small group's, a row of blocks a row) conv, add, copies, attention residual and
              * norms in one pass (k_ink_resn) */
             k_ink_resn<<<dim3(INK_RN_P, (unsigned)m[4]), INK_RN_T, 0, s>>>(dr, denv, m[0], m[1], m[2], m[3]);
-            gg_skip = r + nr - 1;
+            /* (an attention residual alone is one record: no skip. r itself as gg_skip outlived the program when r
+             * was its last, and the next program made at those addresses lost its first record: a program of one
+             * GP_INK_ATTN_RES run again and again, each new, gave its output every second time) */
+            gg_skip = nr > 1 ? r + nr - 1 : NULL;
             return 0;
         }
         unsigned db = 0, dw = 0;

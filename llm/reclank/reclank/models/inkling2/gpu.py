@@ -437,6 +437,10 @@ class InklingDraftGPU:
         prog.tokens = B
         prog = prog.finish()
         from reclank.backends.cuda.runtime import GPUProgram
+        # (a live program of the target's LRU, as the Gemma drafter's: the head's device copy is also the target's
+        # head programs', and their eviction freed it under this graph: the server's first draft at 114688 on the
+        # P6000, k_kq_linear_bf12_r reading freed memory)
+        dev.__dict__.setdefault("extra_progs", []).append(prog)
         return prog, GPUProgram(prog, graph=True, mirror=dev.g.mirror)
 
     def qrows(self):
