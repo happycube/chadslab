@@ -761,6 +761,31 @@ and 376/376 top tokens agree in both forms. The image prompt went from
 form is now the default of a dense model, and the 26B keeps float32 x.
 RECLANK_GPU_Q4_I8_DENSE=1 or 0 sets the form for both.
 
+### The head of a verify group of 5 to 8 tokens
+
+The heads of the GGUF files are rc_gpu_q4_head and rc_gpu_q6k_head. They
+had their own kernels for 1 to 4 rows of x only. A group of 5 to 8 rows used the
+general kernel. That kernel keeps 16 sums in local memory. On the 3090,
+the Q4_0 head of the 12B took 9.2 ms for 8 rows, and 0.7 ms for 1 row.
+
+The kernels for 5 to 8 rows now have their own forms too. The terms of
+each sum have the same order, so each row has the bits of a step.
+
+    rows of x            1      4      5      6      7      8
+    Q4_0 head, before    0.7    2.2    5.7    7.0    8.1    9.2   ms
+    Q4_0 head, now       0.7    2.2    2.5    2.8    3.1    3.5   ms
+
+The Q6_K head of 2816 columns (the 26B) takes 4.4 ms for 8 rows. The
+general kernel took 6.7 ms for 9 rows. This table gives the 12B in tokens
+a second (the Q4_K_XL file, its MTP drafter, 256 greedy tokens):
+
+    drafts              plain   3       5       7
+    before              72.7    134.1   104.3   87.0
+    now                 72.4    133.2   120.7   102.2
+
+The tokens are the same as the plain decode. The default (3 drafts and the
+stop 0.9) uses groups of 4 rows or fewer, so its speed does not change.
+
 ### The 12B against llama.cpp
 
 The test used the four prompts of bench_mtp_llamacpp.py and 200 greedy

@@ -47,3 +47,47 @@ def test_unreached_drafts_take_the_last_acceptance():
     a = ad.accept()
     assert abs(a[1] - 1.0) < 1e-9 and a[2] < 0.01
     assert a[3:] == [a[2]] * 5
+
+
+# Inkling on the 3090: a plain step 13 ms, a round of k drafts (the draft and the verify of k + 1 rows)
+ICOST = {0: 0.0130, 1: 0.0197, 2: 0.0242, 3: 0.0285}
+
+
+def irun(ad, rounds, kept_of):
+    picks = []
+    for _ in range(rounds):
+        k = ad.pick()
+        picks.append(k)
+        ad.update(k, min(k, kept_of(k)), ICOST[k])
+    return picks
+
+
+def test_no_drafts_when_few_are_kept_with_probes():
+    ad = AdaptiveDrafts(range(0, 4), start=3)
+    irun(ad, 12, lambda k: k)
+    # nothing kept: plain steps, a round of drafts now and then, the waits between them doubling
+    picks = irun(ad, 400, lambda k: 0)
+    tail = picks[60:]
+    assert tail.count(0) > 0.95 * len(tail)
+    probes = [i for i, k in enumerate(picks) if k > 0 and i > 20]
+    gaps = [b - a for a, b in zip(probes, probes[1:])]
+    assert gaps and gaps[-1] > AdaptiveDrafts.PROBE[1] and gaps[-1] <= AdaptiveDrafts.PROBE[1] + 2
+
+
+def test_no_drafts_then_drafts_again_when_kept():
+    ad = AdaptiveDrafts(range(0, 4), start=3)
+    irun(ad, 12, lambda k: k)
+    irun(ad, 300, lambda k: 0)
+    # every draft kept (code): the probes find it, then 3 drafts a round
+    assert irun(ad, 200, lambda k: k)[-1] == 3
+
+
+def test_zero_rounds_keep_the_acceptance():
+    ad = AdaptiveDrafts(range(0, 4), start=1)
+    for _ in range(30):
+        ad.update(1, 0, ICOST[1])
+        ad.update(1, 1, ICOST[1])
+    a1 = ad.accept()[1]
+    for _ in range(100):
+        ad.update(0, 0, ICOST[0])
+    assert abs(ad.accept()[1] - a1) < 1e-9 and ad.reach[1] >= 1.0

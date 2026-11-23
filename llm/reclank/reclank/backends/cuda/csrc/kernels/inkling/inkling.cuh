@@ -19,9 +19,20 @@
 #define INK_AR_T 1024
 #define INK_AR_MAXS 6
 #define INK_AR_MAXQ 4
-__global__ void __launch_bounds__(INK_AR_T) k_ink_attn_res(const gp_rec *r, const int64_t *e);
+/* The bound of k_ink_attn_res and k_ink_chain: on Pascal at most 64 registers by __maxnreg__ (ptxas gave
+ * __launch_bounds__(1024) 32, for two blocks an SM, and spilled 424 bytes: the P6000, a verify group of 3 rows
+ * 45 -> 17 us; an explicit (1024, 1) still 32); elsewhere the bound of INK_AR_T threads. */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+#define INK_AR_BOUNDS __maxnreg__(64)
+#else
+#define INK_AR_BOUNDS __launch_bounds__(INK_AR_T)
+#endif
+__global__ void INK_AR_BOUNDS k_ink_attn_res(const gp_rec *r, const int64_t *e);
 /* GP_INK_ATTN_RES of more than INK_AR_MAXQ queries (a pass's messages): a block of 256 a (query, row) */
 __global__ void __launch_bounds__(256) k_ink_attn_res_q(const gp_rec *r, const int64_t *e);
+/* GP_INK_ATTN_RES of a prompt's group (t >= INK_ARW_T rows, nq <= INK_AR_MAXQ): a warp a row, 4 a block of 128 */
+#define INK_ARW_T 64
+__global__ void __launch_bounds__(128) k_ink_attn_res_w(const gp_rec *r, const int64_t *e);
 
 /* GP_INK_RMSCAT: h [t, H], m [t, H], out [t, 2 H], t, H, eps: out = [rms(h), rms(m)] (no weight), the
  * input of a message gate's down projection (Inkling2Model._gate). A block of INK_AR_T a token. */
@@ -106,13 +117,15 @@ __global__ void k_ink_conv_state_n(const gp_rec *r, const int64_t *e);
  * GP_RMS_NORM, GP_ADD, GP_SIGMUL, GP_COPY of one row): r0 .. r0 + n - 1 in one block of INK_AR_T, each as its
  * own kernel computes it (the same bits; GP_RMS_NORM's sum in the block's order, not k_rms_norm's of 256), the
  * threads synced between them. */
-__global__ void __launch_bounds__(INK_AR_T) k_ink_chain(const gp_rec *r0, const int64_t *e, int n);
+__global__ void INK_AR_BOUNDS k_ink_chain(const gp_rec *r0, const int64_t *e, int n);
 
 /* The runner's fused records of a step (runner.cu ink_resn): [GP_INK_CONV] [GP_ADD] [GP_COPY]... GP_INK_ATTN_RES
  * [GP_RMS_NORM]... of one row: INK_RN_P blocks of INK_RN_T (a power of 2: the barrier's count wraps), a thread
  * a channel (H <= INK_RN_P INK_RN_T), two barriers of the grid. */
 #define INK_RN_T 96
 #define INK_RN_P 32
+/* the most rows of k_ink_resn's small groups (gridDim.y: a verify group of up to 3 drafts) */
+#define INK_RN_MAXT 4
 __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const int64_t *e, int cv, int ad, int nc,
                                                      int nn);
 __global__ void __launch_bounds__(INK_RN_T) k_ink_mixn(const gp_rec *r0, const int64_t *e, int na, int nn);
@@ -155,6 +168,13 @@ __global__ void __launch_bounds__(256) k_ink_qmoe_x2(const gp_rec *r, const int6
 #define INK_TC_Q 64
 #define INK_TC_K 32
 __global__ void __launch_bounds__(128, 2) k_ink_attn_tc(const gp_rec *r, const int64_t *e);
+/* GP_INK_ATTN of a prompt's group without the tensor cores (k_ink_attn_f; t > INK_AT_TMAX, no bidir nor anchor,
+ * hd 128, dr 16, G query heads a key head): FlashAttention on the CUDA cores in float32, a block a (key head,
+ * INK_AF_Q queries) with the G heads' rows of its queries, the keys in tiles of INK_AF_K staged as float32 */
+#define INK_AF_Q 8
+#define INK_AF_K 32
+template <int G>
+__global__ void __launch_bounds__(128) k_ink_attn_f(const gp_rec *r, const int64_t *e);
 /* GP_KQ_GROUP_MOE's KQ_MXF8 experts of a prompt's group on the tensor cores in bfloat16 (x two planes; the
  * runner's choice for Inkling: DN 0 gate and up, 1 down; the window w0, wn of the sort) */
 template <int DN>

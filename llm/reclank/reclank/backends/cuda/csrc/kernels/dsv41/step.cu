@@ -1352,6 +1352,131 @@ __global__ void __launch_bounds__(1024) k_ds_markov(const gp_rec *r, const int64
     }
 }
 
+/* GP_DS_MARKOV with part (operand 5: float32 [2 DS_MK_NB + 1], the last word 0 between runs) and fb (operand 6,
+ * optional: a bias [V] added to bias first, bias = bias + fb written back; the GP_ADD before it, the same bits):
+ * DS_MK_NB blocks over the row, each block's argmax into part, the last block (a ticket in part's last word)
+ * takes the first of the largest of them (k_ds_markov's: the first of the largest of the row) and sets the word
+ * back to 0. One block of 1024 read the 200058 logits of Inkling's row at ~30 GB/s (85 us on the 3090).
+ * Operand 7 (optional: rs, float32 [4]: the temperature t, the seed's two words as bits) and 8 (the softcap cap):
+ * with t > 0 the token sampled from softmax(softcap(row) / t) by the Gumbel-max rule, softcap(v) / t + g with
+ * g = -log(-log(U)), U of a hash of (the seed, i, the token) (the drafts of rejection sampling: their row of
+ * logits stays, the argmax of v with t <= 0). */
+__device__ __forceinline__ uint32_t ds_mix(uint32_t h)
+{
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h;
+}
+
+__global__ void __launch_bounds__(256) k_ds_markov_mb(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    const int i = DI(3), V = DI(4);
+    const float *rs = r->tag[7] == GP_T_NONE ? NULL : DP(const float, 7);
+    const float st = rs ? rs[0] : 0.f, cap = rs ? df(r, e, 8) : 0.f, it = st > 0.f ? 1.f / st : 0.f;
+    const uint32_t key = rs ? ds_mix((uint32_t)i * 0x9e3779b9u ^ ds_mix(__float_as_uint(rs[1]) ^
+                                                                        ds_mix(__float_as_uint(rs[2]) + 0x632be5abu)))
+                            : 0u;
+    float *lg = DP(float, 0) + (size_t)i * V;
+    float *b = DP(float, 1);
+    const float *fb = r->tag[6] == GP_T_NONE ? NULL : DP(const float, 6);
+    float *part = DP(float, 5);
+    unsigned *ticket = (unsigned *)(part + 2 * DS_MK_NB);
+    float best = -INFINITY;
+    int bi = V;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < V; c += gridDim.x * blockDim.x) {
+        float bb = b[c];
+        if (fb) {
+            bb = bb + fb[c];
+            b[c] = bb;
+        }
+        const float v = lg[c] + bb;
+        lg[c] = v;
+        float sc = v;
+        if (st > 0.f) {
+            const uint32_t h = ds_mix(ds_mix((uint32_t)c ^ key) + key);
+            /* (23 bits: U at most 1 - 2^-24, which float32 holds; 24 bits gave 1 - 2^-25, rounded to 1, an
+             * infinite g: a random token once in 2^24 values, 1.2% of Inkling's draws) */
+            const float U = ((float)(h >> 9) + 0.5f) * (1.f / 8388608.f);
+            sc = (cap > 0.f ? cap * tanhf(v / cap) : v) * it - logf(-logf(U));
+        }
+        if (sc > best) {
+            best = sc;
+            bi = c;
+        }
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ bool last;
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v2 = __shfl_xor_sync(RC_FULL_MASK, best, o);
+        const int i2 = __shfl_xor_sync(RC_FULL_MASK, bi, o);
+        if (v2 > best || (v2 == best && i2 < bi)) {
+            best = v2;
+            bi = i2;
+        }
+    }
+    if (threadIdx.x % 32 == 0) {
+        sv[threadIdx.x / 32] = best;
+        si[threadIdx.x / 32] = bi;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int)(blockDim.x / 32); ++w) {
+            if (sv[w] > sv[0] || (sv[w] == sv[0] && si[w] < si[0])) {
+                sv[0] = sv[w];
+                si[0] = si[w];
+            }
+        }
+        part[blockIdx.x] = sv[0];
+        part[DS_MK_NB + blockIdx.x] = __int_as_float(si[0]);
+        __threadfence();
+        last = atomicAdd(ticket, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) {
+        return;
+    }
+    __threadfence();
+    best = -INFINITY;
+    bi = V;
+    for (int k = threadIdx.x; k < (int)gridDim.x; k += blockDim.x) {
+        const float v = __ldcg(part + k);
+        const int j = __float_as_int(__ldcg(part + DS_MK_NB + k));
+        if (v > best || (v == best && j < bi)) {
+            best = v;
+            bi = j;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v2 = __shfl_xor_sync(RC_FULL_MASK, best, o);
+        const int i2 = __shfl_xor_sync(RC_FULL_MASK, bi, o);
+        if (v2 > best || (v2 == best && i2 < bi)) {
+            best = v2;
+            bi = i2;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x % 32 == 0) {
+        sv[threadIdx.x / 32] = best;
+        si[threadIdx.x / 32] = bi;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int)(blockDim.x / 32); ++w) {
+            if (sv[w] > sv[0] || (sv[w] == sv[0] && si[w] < si[0])) {
+                sv[0] = sv[w];
+                si[0] = si[w];
+            }
+        }
+        DP(int, 2)[i + 1] = si[0];
+        *ticket = 0u;
+    }
+}
+
 /* GP_DS_CONF: x [n, dim] (the input of the head before its norm), me [n, rk]
  * (the Markov embeddings), w [dim + rk] (float32), out [n], n, dim, rk: the
  * logit of the confidence of each draft position (model.py

@@ -236,6 +236,16 @@ class Sampler:
 
     def __call__(self, logits):
         """Return the id of the next token and add it to the history."""
+        dev = getattr(logits, "sample_dev", None)
+        if dev is not None and (self.greedy or (
+                self.temperature > 0.0 and self.top_k is None and self.top_p is None and self.min_p is None
+                and not self._penalty_on())):
+            # A row on the device (inkling2.gpu.DevLogits): the token there, from the same draw of the
+            # generator as rng.choice's (the temperature alone needs the whole row: 5.5 ms of NumPy for
+            # 200058 logits). Greedy draws nothing, as below.
+            token = dev(0.0, None) if self.greedy else dev(self.temperature, self.rng.random())
+            self.counts[token] = self.counts.get(token, 0) + 1
+            return token
         if self.greedy:
             # No copy to float64: the argmax of the float32 values is the same.
             token = ops.argmax(np.ascontiguousarray(logits, dtype=np.float32).reshape(-1))

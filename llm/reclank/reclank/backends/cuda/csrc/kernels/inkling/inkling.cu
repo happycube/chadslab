@@ -124,10 +124,107 @@ __device__ __forceinline__ void ink_attn_res_row(const gp_rec *r, const int64_t 
     (void)t;
 }
 
-__global__ void __launch_bounds__(INK_AR_T) k_ink_attn_res(const gp_rec *r, const int64_t *e)
+__global__ void INK_AR_BOUNDS k_ink_attn_res(const gp_rec *r, const int64_t *e)
 {
     PDL_START();
     ink_attn_res_row(r, e, blockIdx.x);
+}
+
+/* GP_INK_ATTN_RES of a prompt's group, a warp a row (4 a block of 128): each lane's channels (lane + 32 i) of the
+ * states' sums of squares and the queries' dots, one reduction of the warp (every lane the totals), each lane the
+ * coefficients, then the outputs. k_ink_attn_res's block of INK_AR_T threads a row (2 or 3 channels a thread) was
+ * bound by its 30 reductions in 32 warps and its syncs: 3.1 ms a group of 1024 rows on the P6000. Not its order of
+ * sums. */
+__global__ void __launch_bounds__(128) k_ink_attn_res_w(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    constexpr int NQ1 = INK_AR_MAXQ + 1, NV = INK_AR_MAXS * NQ1;
+    const int nb = DI(2), nq = DI(5), t = DI(6), H = DI(7);
+    const int64_t bstride = di(r, e, 8), ostride = di(r, e, 9);
+    const float eps = df(r, e, 10);
+    const int j = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (j >= t) {
+        return;
+    }
+    const float *qv = DP(const float, 0), *blocks = DP(const float, 1), *partial = DP(const float, 3);
+    float *out = DP(float, 4);
+    const int ns = nb + 1;
+    const float *row[INK_AR_MAXS];
+    #pragma unroll
+    for (int s = 0; s < INK_AR_MAXS; ++s) {
+        row[s] = s < nb ? blocks + (size_t)s * bstride + (size_t)j * H : partial + (size_t)j * H;
+    }
+    float acc[NV];
+    #pragma unroll
+    for (int i = 0; i < NV; ++i) {
+        acc[i] = 0.f;
+    }
+    for (int c = lane; c < H; c += 32) {
+        float qc[INK_AR_MAXQ];
+        #pragma unroll
+        for (int q = 0; q < INK_AR_MAXQ; ++q) {
+            qc[q] = q < nq ? qv[(size_t)q * H + c] : 0.f;
+        }
+        #pragma unroll
+        for (int s = 0; s < INK_AR_MAXS; ++s) {
+            if (s < ns) {
+                const float x = row[s][c];
+                acc[s * NQ1] = fmaf(x, x, acc[s * NQ1]);
+                #pragma unroll
+                for (int q = 0; q < INK_AR_MAXQ; ++q) {
+                    acc[s * NQ1 + 1 + q] = fmaf(qc[q], x, acc[s * NQ1 + 1 + q]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < NV; ++i) {
+        if (i / NQ1 < ns && (i % NQ1 == 0 || i % NQ1 - 1 < nq)) {
+            for (int o = 16; o > 0; o >>= 1) {
+                acc[i] += __shfl_xor_sync(RC_FULL_MASK, acc[i], o);
+            }
+        }
+    }
+    /* the coefficient of state s for query q: softmax_s(rs_s dot / sqrt(H)) rs_s */
+    float coef[INK_AR_MAXQ][INK_AR_MAXS];
+    const float sh = sqrtf((float)H);
+    #pragma unroll
+    for (int q = 0; q < INK_AR_MAXQ; ++q) {
+        float rs[INK_AR_MAXS], sc[INK_AR_MAXS], mx = -INFINITY, sum = 0.f;
+        #pragma unroll
+        for (int s = 0; s < INK_AR_MAXS; ++s) {
+            rs[s] = s < ns ? rsqrtf(acc[s * NQ1] / (float)H + eps) : 0.f;
+            sc[s] = s < ns ? rs[s] * acc[s * NQ1 + 1 + q] / sh : -INFINITY;
+            mx = fmaxf(mx, sc[s]);
+        }
+        #pragma unroll
+        for (int s = 0; s < INK_AR_MAXS; ++s) {
+            sc[s] = s < ns ? expf(sc[s] - mx) : 0.f;
+            sum += sc[s];
+        }
+        #pragma unroll
+        for (int s = 0; s < INK_AR_MAXS; ++s) {
+            coef[q][s] = sc[s] / sum * rs[s];
+        }
+    }
+    for (int c = lane; c < H; c += 32) {
+        float x[INK_AR_MAXS];
+        #pragma unroll
+        for (int s = 0; s < INK_AR_MAXS; ++s) {
+            x[s] = s < ns ? row[s][c] : 0.f;
+        }
+        #pragma unroll
+        for (int q = 0; q < INK_AR_MAXQ; ++q) {
+            if (q < nq) {
+                float v = 0.f;
+                #pragma unroll
+                for (int s = 0; s < INK_AR_MAXS; ++s) {
+                    v = fmaf(coef[q][s], x[s], v);
+                }
+                out[(size_t)q * ostride + (size_t)j * H + c] = v;
+            }
+        }
+    }
 }
 
 /* GP_INK_ATTN_RES of many queries (a pass's messages: 48) on a few rows: a block a (query, row) */
@@ -881,6 +978,8 @@ __global__ void k_ink_rnn(const gp_rec *r, const int64_t *e)
 __global__ void k_ink_conv_state_n(const gp_rec *r, const int64_t *e)
 {
     PDL_START();
+    /* (gridDim.y records from r, apart from one another: a commit's, the runner's batch) */
+    r += blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x, C = DI(2);
     if (c >= C) {
         return;
@@ -902,17 +1001,20 @@ __global__ void k_ink_conv_state_n(const gp_rec *r, const int64_t *e)
 
 /* The records r0 .. r0 + n - 1 of a step (one row each; the runner's ink_chain): each record's row as its own
  * kernel does it (the same code, the same bits), in order, the block's threads synced between them (a record
- * reads what those before it wrote). A block of INK_AR_T. */
-__global__ void __launch_bounds__(INK_AR_T) k_ink_chain(const gp_rec *r0, const int64_t *e, int n)
+ * reads what those before it wrote). A block of INK_AR_T. Records apart from one another (GP_INK_QR, GP_INK_CONV
+ * to the cache) of a small group: gridDim.y its rows, block (b, j) record b's row j (a conv of more rows leaves
+ * its state to the group's commit: the runner's ink_chain_t). */
+__global__ void INK_AR_BOUNDS k_ink_chain(const gp_rec *r0, const int64_t *e, int n)
 {
     PDL_START();
     /* (par: gridDim.x = n, block b runs record b alone: records apart from one another) */
     const bool par = gridDim.x > 1;
+    const int j = blockIdx.y;
     for (int k = par ? (int)blockIdx.x : 0; k < (par ? (int)blockIdx.x + 1 : n); ++k) {
         const gp_rec *r = r0 + k;
         switch (r->op) {
         case GP_INK_CONV:
-            ink_conv_row(r, e, 0, true);
+            ink_conv_row(r, e, j, gridDim.y == 1);
             break;
         case GP_INK_ATTN_RES:
             ink_attn_res_row(r, e, 0);
@@ -921,7 +1023,7 @@ __global__ void __launch_bounds__(INK_AR_T) k_ink_chain(const gp_rec *r0, const 
             ink_rmscat_row(r, e, 0);
             break;
         case GP_INK_QR:
-            ink_qr_row(r, e, 0);
+            ink_qr_row(r, e, j);
             break;
         case GP_INK_GATE_MIX: {
             const int64_t m = di(r, e, 5);
@@ -988,24 +1090,25 @@ __global__ void __launch_bounds__(INK_AR_T) k_ink_chain(const gp_rec *r0, const 
 /* k_ink_resn's sums of each block, and its barrier's count (each block adds 1 at each barrier: the count only
  * grows; INK_RN_P divides 2^32, so the target of a barrier holds across the wrap) */
 #define INK_RN_SUMS (INK_AR_MAXS * (INK_AR_MAXQ + 1) + INK_AR_MAXS * (INK_AR_MAXS - 1) / 2 + INK_AR_MAXQ)
-static __device__ float g_ink_rn_part[2][INK_RN_P][INK_RN_SUMS];
-static __device__ unsigned int g_ink_rn_bar;
+static __device__ float g_ink_rn_part[2][INK_RN_MAXT][INK_RN_P][INK_RN_SUMS];
+static __device__ unsigned int g_ink_rn_bar[INK_RN_MAXT];
 
-/* every block of the grid (INK_RN_P of them, each on an SM of its own: a kernel of the stream alone) here */
-__device__ __forceinline__ void ink_rn_barrier()
+/* every block of row j of the grid (INK_RN_P of them; k_ink_resn of a small group: a row of blocks for each of
+ * its rows, gridDim.y, each row its own count) here */
+__device__ __forceinline__ void ink_rn_barrier(const int j = 0)
 {
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
-        const unsigned int old = atomicAdd(&g_ink_rn_bar, 1u);
+        const unsigned int old = atomicAdd(&g_ink_rn_bar[j], 1u);
         const unsigned int target = (old / INK_RN_P + 1u) * INK_RN_P;
         unsigned int cur;
         do {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
-            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(&g_ink_rn_bar) : "memory");
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(&g_ink_rn_bar[j]) : "memory");
 #else
             /* no ld.acquire before Volta (the P6000's build): a volatile load, the fence below orders the reads */
-            cur = *(volatile unsigned int *)&g_ink_rn_bar;
+            cur = *(volatile unsigned int *)&g_ink_rn_bar[j];
 #endif
         } while ((int)(cur - target) < 0);
         __threadfence();
@@ -1021,11 +1124,15 @@ __device__ __forceinline__ void ink_rn_barrier()
  * each thread one channel through all the records: its conv, add, copies and sums of the attention residual
  * (and the states' Gram matrix, whose product with the coefficients gives each output's sum of squares for the
  * norms); a barrier; every block adds the blocks' sums in order (the same bits in each), the coefficients, its
- * outputs and their norms. The conv and the add have their kernels' bits; the sums are in this kernel's order. */
+ * outputs and their norms. The conv and the add have their kernels' bits; the sums are in this kernel's order.
+ * A small group (gridDim.y = its rows t, at most INK_RN_MAXT: a verify group's): row j of every record by the
+ * blocks (x, j), each row as a step's (its own barrier and sums: a row has the bits of a step's); the conv of
+ * more than one row leaves its state (k_ink_conv's rule: GP_INK_CONV_STATE makes it). */
 __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const int64_t *e, int cv, int ad, int nc,
                                                      int nn)
 {
     PDL_START();
+    const int j = blockIdx.y;
     /* nn < 0: no attention residual (the conv, the add, the copies only); H their rows' */
     const bool has_ar = nn >= 0;
     nn = nn < 0 ? 0 : nn;
@@ -1045,7 +1152,10 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const i
     /* (no conv nor add: the partial is the first copy's source, or the attention residual's) */
     const float *part_in = !cv && !ad && nc > 0 ? (const float *)(intptr_t)di(r0, e, 0)
                                                 : (has_ar ? DP(const float, 3) : NULL);
-    float *aout = has_ar ? DP(float, 4) : NULL;
+    part_in = part_in ? part_in + (size_t)j * H : NULL;
+    /* (the outputs' base, the queries' x of the norms: row j's at + j H) */
+    float *aout0 = has_ar ? DP(float, 4) : NULL;
+    float *aout = aout0 ? aout0 + (size_t)j * H : NULL;
     const float *cx = NULL, *cw = NULL, *aa = NULL, *bb = NULL;
     float *cst = NULL, *cout = NULL, *aout2 = NULL;
     int64_t C = 0;
@@ -1054,11 +1164,13 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const i
         r = r0;
         cx = DP(const float, 0), cw = DP(const float, 2), cst = DP(float, 3), cout = DP(float, 4);
         C = di(r, e, 7);
-        keep = r->tag[17] != GP_T_NONE && di(r, e, 17) != 0;
+        keep = (r->tag[17] != GP_T_NONE && di(r, e, 17) != 0) || gridDim.y > 1;
+        cout += (size_t)j * C;
     }
     if (ad) {
         r = r0 + cv;
-        aa = DP(const float, 0), bb = DP(const float, 1), aout2 = DP(float, 2);
+        aa = DP(const float, 0) + (size_t)j * H, bb = DP(const float, 1) + (size_t)j * H;
+        aout2 = DP(float, 2) + (size_t)j * H;
         conv_a = cv && aa == cout;
     }
     /* the sums: each state's squares and dots with the queries (NV), the states' products of pairs s < s2 (NG:
@@ -1095,10 +1207,11 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const i
         if (k < nn) {
             const gp_rec *rn = ra + 1 + k;
             cat[k] = rn->op == GP_INK_RMSCAT;
-            nqi[k] = (int)((di(rn, e, 0) - (int64_t)(intptr_t)aout) / (int64_t)(4 * ostride));
+            nqi[k] = (int)((di(rn, e, 0) - (int64_t)(intptr_t)aout0) / (int64_t)(4 * ostride));
             const float *w = (const float *)(intptr_t)di(rn, e, 1);
             if (own) {
-                nwv[k] = w ? w[c] : 1.f;
+                /* (GP_INK_RMSCAT's operand 1 the message: row j's) */
+                nwv[k] = w ? w[(cat[k] ? (size_t)j * H : 0) + c] : 1.f;
                 macc[k] = cat[k] ? nwv[k] * nwv[k] : 0.f;
             }
         }
@@ -1107,7 +1220,9 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const i
         /* the partial's channel c: the conv, the add, the copies (or the attention residual's partial) */
         float pv;
         if (cv) {
-            const float s0 = cst[c], s1 = cst[(size_t)C + c], s2 = cst[(size_t)2 * C + c], x0 = cx[c];
+            /* (row j: the inputs j - 3 .. j, the state's rows before the run: ink_conv_in) */
+            const float s0 = ink_conv_in(cx, cst, j - 3, c, (int)C), s1 = ink_conv_in(cx, cst, j - 2, c, (int)C),
+                        s2 = ink_conv_in(cx, cst, j - 1, c, (int)C), x0 = cx[(size_t)j * C + c];
             const float w0 = cw[(size_t)c * 4 + 0], w1 = cw[(size_t)c * 4 + 1], w2 = cw[(size_t)c * 4 + 2],
                         w3 = cw[(size_t)c * 4 + 3];
             const float bv = ad ? (conv_a ? bb[c] : aa[c]) : 0.f;
@@ -1136,11 +1251,11 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const i
         }
         for (int k = 0; k < nc; ++k) {
             r = r0 + cv + ad + k;
-            DP(float, 1)[c] = pv;
+            DP(float, 1)[(size_t)j * H + c] = pv;
         }
         #pragma unroll
         for (int s_ = 0; s_ < S; ++s_) {
-            xs[s_] = s_ < nb ? blocks[(size_t)s_ * bstride + c] : (s_ == nb ? pv : 0.f);
+            xs[s_] = s_ < nb ? blocks[(size_t)s_ * bstride + (size_t)j * H + c] : (s_ == nb ? pv : 0.f);
         }
 
         #pragma unroll
@@ -1197,13 +1312,13 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const i
         for (int w = 0; w < nw; ++w) {
             v += wsum[w][threadIdx.x];
         }
-        g_ink_rn_part[0][blockIdx.x][threadIdx.x] = v;
+        g_ink_rn_part[0][j][blockIdx.x][threadIdx.x] = v;
     }
-    ink_rn_barrier();
+    ink_rn_barrier(j);
     if (threadIdx.x < NT) {
         float v = 0.f;
         for (int b = 0; b < INK_RN_P; ++b) {
-            v += __ldcg(&g_ink_rn_part[0][b][threadIdx.x]);
+            v += __ldcg(&g_ink_rn_part[0][j][b][threadIdx.x]);
         }
         tot[threadIdx.x] = v;
     }
@@ -1292,6 +1407,7 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const i
                 o = q == nqi[k] ? ov[q] : o;
             }
             const float sc = nsc[k];
+            out += (size_t)j * (cat[k] ? 2 : 1) * H;
             if (cat[k]) {
                 out[c] = o * sc;
                 out[H + c] = nwv[k] * msc[k];
@@ -1305,15 +1421,19 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const i
 
 /* The runner's [GP_INK_GATE_MIX].. [GP_RMS_NORM].. of a step (ink_mixn: na mixes of one row, then nn norms each of
  * a mix's out): INK_RN_P blocks of INK_RN_T, a thread a channel; the mixes (their kernel's bits) and the sums of
- * the norms; a barrier; the norms. */
+ * the norms; a barrier; the norms. A small group (gridDim.y = its rows, at most INK_RN_MAXT): row j by the blocks
+ * (x, j), each row as a step's (its own barrier and sums). */
 __global__ void __launch_bounds__(INK_RN_T) k_ink_mixn(const gp_rec *r0, const int64_t *e, int na, int nn)
 {
     PDL_START();
     constexpr int Q = INK_AR_MAXQ;
-    const int H = (int)di(r0, e, 5);
+    const int j = blockIdx.y;
+    const int H = (int)(di(r0, e, 5) / (int64_t)gridDim.y);
     const int per = (H + INK_RN_P - 1) / INK_RN_P;
-    const int c = blockIdx.x * per + threadIdx.x;
-    const bool own = threadIdx.x < per && c < H;
+    const int c0 = blockIdx.x * per + threadIdx.x;
+    const bool own = threadIdx.x < per && c0 < H;
+    /* (c: the channel's place in the rows' arrays; c0 its column) */
+    const int c = j * H + c0;
     float mo[Q];
     int64_t mp[Q];
     #pragma unroll
@@ -1346,7 +1466,7 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_mixn(const gp_rec *r0, const i
             }
             const float *w = DP(const float, 1);
             if (own) {
-                nwv[k] = w ? w[c] : 1.f;
+                nwv[k] = w ? w[c0] : 1.f;
             }
         }
     }
@@ -1384,13 +1504,13 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_mixn(const gp_rec *r0, const i
         for (int w = 0; w < nw; ++w) {
             v += wsum[w][threadIdx.x];
         }
-        g_ink_rn_part[1][blockIdx.x][threadIdx.x] = v;
+        g_ink_rn_part[1][j][blockIdx.x][threadIdx.x] = v;
     }
-    ink_rn_barrier();
+    ink_rn_barrier(j);
     if (threadIdx.x < nn) {
         float v = 0.f;
         for (int b = 0; b < INK_RN_P; ++b) {
-            v += __ldcg(&g_ink_rn_part[1][b][threadIdx.x]);
+            v += __ldcg(&g_ink_rn_part[1][j][b][threadIdx.x]);
         }
         nsc[threadIdx.x] = 1.0f / sqrtf(v / (float)H + df(r0 + na + threadIdx.x, e, 5));
     }
@@ -1410,8 +1530,8 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_mixn(const gp_rec *r0, const i
     }
 }
 
-/* k_ink_router's count of the blocks done (atomicInc: back to 0 by the last) */
-static __device__ unsigned int g_ink_rt_cnt;
+/* k_ink_router's count of the blocks done of each row (atomicInc: back to 0 by the last) */
+static __device__ unsigned int g_ink_rt_cnt[INK_RN_MAXT];
 
 /* The runner's GP_KQ_LINEAR of the router (float32 rows, one token) and the GP_ROUTER_SIG of its logits (ink_router):
  * k_kq_linear's rows (a warp a row: its bits), then the last block's first warp makes k_router_sig's choices (E <=
@@ -1419,14 +1539,17 @@ static __device__ unsigned int g_ink_rt_cnt;
 __global__ void __launch_bounds__(32 * KQ_RPB) k_ink_router(const gp_rec *r, const int64_t *e, const gp_rec *rs)
 {
     PDL_START();
+    /* (a small group: gridDim.y its tokens, token j's rows by the blocks (x, j) and its choices by the last of
+     * them, as a step's) */
+    const int j = blockIdx.y;
     {
         const int row = blockIdx.x * KQ_RPB + threadIdx.x / 32;
         const int rows = DI(6), cols = DI(7), type = DI(5);
         if (row < rows) {
             const uint8_t *w = DP(const uint8_t, 4) + (size_t)row * kq_row_bytes(type, cols);
-            const float v = kq_row(type, w, DP(const float, 3), cols);
+            const float v = kq_row(type, w, DP(const float, 3) + (size_t)j * cols, cols);
             if (threadIdx.x % 32 == 0) {
-                DP(float, 9)[row] = v;
+                DP(float, 9)[(size_t)j * rows + row] = v;
             }
         }
     }
@@ -1434,7 +1557,7 @@ __global__ void __launch_bounds__(32 * KQ_RPB) k_ink_router(const gp_rec *r, con
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        last = atomicInc(&g_ink_rt_cnt, gridDim.x - 1) == gridDim.x - 1;
+        last = atomicInc(&g_ink_rt_cnt[j], gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last || threadIdx.x >= 32) {
@@ -1443,7 +1566,7 @@ __global__ void __launch_bounds__(32 * KQ_RPB) k_ink_router(const gp_rec *r, con
     __threadfence();
     r = rs;
     const int E = DI(2), k = DI(3), lane = threadIdx.x;
-    const float *l = DP(const float, 0);
+    const float *l = DP(const float, 0) + (size_t)j * E;
     const float *bias = r->tag[6] == GP_T_NONE ? NULL : DP(const float, 6);
     float sv[4], cv[4];
     #pragma unroll
@@ -1456,8 +1579,8 @@ __global__ void __launch_bounds__(32 * KQ_RPB) k_ink_router(const gp_rec *r, con
             cv[u] = sv[u] + (bias != NULL ? bias[x] : 0.f);
         }
     }
-    float *val = DP(float, 4);
-    int *idx = DP(int, 5);
+    float *val = DP(float, 4) + (size_t)j * k;
+    int *idx = DP(int, 5) + (size_t)j * k;
     float sum = 0.f, mine = 0.f;
     int mi = 0;
     for (int s2 = 0; s2 < k; ++s2) {
@@ -2322,3 +2445,197 @@ __global__ void __launch_bounds__(256) k_ink_qmoe_mx(const gp_rec *r, const int6
 }
 template __global__ void k_ink_qmoe_mx<0>(gp_rec const*, long const*, int, int);
 template __global__ void k_ink_qmoe_mx<1>(gp_rec const*, long const*, int, int);
+
+/* k_ink_attn_f's part of a tile's K or V rows (INK_AF_K x 128 halves: 16-byte loads, 4 a thread of 128) into
+ * registers, and from there to the tile's float32 rows */
+__device__ __forceinline__ void ink_af_fetch(uint4 *pf, const __half *src, int64_t kt0, int64_t kmax, int64_t ring,
+                                             size_t kst, int g)
+{
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int idx = threadIdx.x + 128 * u, kk = idx / 16, c8 = idx % 16;
+        const int64_t kp = kt0 + kk;
+        pf[u] = make_uint4(0u, 0u, 0u, 0u);
+        if (kp <= kmax) {
+            const int64_t row = ring > 0 ? kp % ring : kp;
+            pf[u] = *(const uint4 *)(src + (size_t)row * kst + (size_t)g * 128 + 8 * c8);
+        }
+    }
+}
+
+template <int PK>
+__device__ __forceinline__ void ink_af_store(const uint4 *pf, float (*kv)[PK])
+{
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int idx = threadIdx.x + 128 * u, kk = idx / 16, c8 = idx % 16;
+        const __half2 *h2 = (const __half2 *)&pf[u];
+        const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]), c = __half22float2(h2[2]),
+                     d = __half22float2(h2[3]);
+        *(float4 *)&kv[kk][8 * c8] = make_float4(a.x, a.y, b.x, b.y);
+        *(float4 *)&kv[kk][8 * c8 + 4] = make_float4(c.x, c.y, d.x, d.y);
+    }
+}
+
+/* GP_INK_ATTN of a prompt's group without the tensor cores (Pascal: no mma.sync for k_ink_attn_tc, and k_ink_attn,
+ * a block a (head, query), built the relative bias from proj and read every key again for each query and head: 1.7 s
+ * of a 2000-token prompt's 6.8 on the P6000). FlashAttention on the CUDA cores, float32: a block a (key head g,
+ * INK_AF_Q queries), the rows of its queries' G heads (row qq G + hh: head g G + hh); a warp INK_AF_Q / 4 queries'
+ * rows. Keys from the lowest of the first query's window to the last query, in tiles of INK_AF_K: K's halves to
+ * float32 rows in shared memory (V then in the same buffer; each tile's other half loaded into registers during the
+ * products before); the scores with a lane a key (q broadcast from shared memory) times the scale, plus the relative
+ * bias of the distance (rs . proj[:, d] for d < ext; the tile's distances' columns staged), causal and in the
+ * window; the online softmax by the warp's reductions; P V with a lane 4 of the 128 values; the sink at the end. Not
+ * k_ink_attn's order of sums. */
+template <int G>
+__global__ void __launch_bounds__(128) k_ink_attn_f(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    constexpr int AF_HD = 128, AF_DR = 16, AF_QT = INK_AF_Q, AF_KT = INK_AF_K, AF_R = AF_QT * G, AF_RW = AF_QT / 4 * G, AF_PK = AF_HD + 4;
+    constexpr int AF_ND = AF_QT + AF_KT - 1;
+    __shared__ __align__(16) float qs[AF_R][AF_HD];
+    __shared__ __align__(16) float kv[AF_KT][AF_PK];
+    __shared__ float ps[AF_R][AF_KT];
+    __shared__ float rss[AF_R][AF_DR];
+    __shared__ float pjs[AF_DR][AF_ND + 1];
+    const int g = blockIdx.x, j0 = blockIdx.y * AF_QT;
+    const int t = DI(8), nh = DI(9), nkv = DI(10), ext = DI(13), win = DI(14);
+    const float scale = df(r, e, 15);
+    const int64_t pos0 = di(r, e, 6), ring = r->tag[16] == GP_T_NONE ? 0 : di(r, e, 16);
+    const float *Q = DP(const float, 0), *RS = DP(const float, 1), *proj = DP(const float, 4), *SK = DP(const float, 5);
+    const __half *K = DP(const __half, 2), *V = DP(const __half, 3);
+    float *out = DP(float, 7);
+    const int w = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const size_t kst = (size_t)nkv * AF_HD;
+    for (int i = threadIdx.x; i < AF_R * AF_HD / 4; i += 128) {
+        const int ri = i / (AF_HD / 4), c4 = i % (AF_HD / 4), jj = j0 + ri / G, hh = ri % G;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (jj < t) {
+            v = *(const float4 *)(Q + ((size_t)jj * nh + g * G + hh) * AF_HD + 4 * c4);
+        }
+        *(float4 *)&qs[ri][4 * c4] = v;
+    }
+    for (int i = threadIdx.x; i < AF_R * AF_DR; i += 128) {
+        const int ri = i / AF_DR, c = i % AF_DR, jj = j0 + ri / G, hh = ri % G;
+        rss[ri][c] = jj < t ? RS[((size_t)jj * nh + g * G + hh) * AF_DR + c] : 0.f;
+    }
+    const int jl = (j0 + AF_QT < t ? j0 + AF_QT : t) - 1;
+    const int64_t qf = pos0 + j0, kmax = pos0 + jl;
+    const int64_t kmin = win > 0 ? (qf - win + 1 > 0 ? qf - win + 1 : 0) : 0;
+    /* this warp's rows: their query's position, the first key of its window, live */
+    int64_t qp[AF_RW], lo[AF_RW];
+    bool live[AF_RW];
+    float acc[AF_RW][4], m[AF_RW], l[AF_RW];
+    #pragma unroll
+    for (int rr = 0; rr < AF_RW; ++rr) {
+        const int jj = j0 + (w * AF_RW + rr) / G;
+        live[rr] = jj < t;
+        qp[rr] = pos0 + jj;
+        lo[rr] = win > 0 ? (qp[rr] - win + 1 > 0 ? qp[rr] - win + 1 : 0) : 0;
+        m[rr] = -INFINITY, l[rr] = 0.f;
+        acc[rr][0] = acc[rr][1] = acc[rr][2] = acc[rr][3] = 0.f;
+    }
+    uint4 pf[4];
+    ink_af_fetch(pf, K, kmin, kmax, ring, kst, g);
+    for (int64_t kt0 = kmin; kt0 <= kmax; kt0 += AF_KT) {
+        __syncthreads();
+        ink_af_store<AF_PK>(pf, kv);
+        const int64_t dmin = qf - (kt0 + AF_KT - 1);
+        for (int i = threadIdx.x; i < AF_DR * AF_ND; i += 128) {
+            const int c = i / AF_ND, dd = i % AF_ND;
+            const int64_t d = dmin + dd;
+            pjs[c][dd] = d >= 0 && d < ext ? proj[(size_t)c * ext + d] : 0.f;
+        }
+        __syncthreads();
+        ink_af_fetch(pf, V, kt0, kmax, ring, kst, g);
+        /* the scores of key kt0 + lane */
+        const int64_t kp = kt0 + lane;
+        float sc[AF_RW];
+        #pragma unroll
+        for (int rr = 0; rr < AF_RW; ++rr) {
+            sc[rr] = 0.f;
+        }
+        #pragma unroll 4
+        for (int c4 = 0; c4 < AF_HD / 4; ++c4) {
+            const float4 k4 = *(const float4 *)&kv[lane][4 * c4];
+            #pragma unroll
+            for (int rr = 0; rr < AF_RW; ++rr) {
+                const float4 q4 = *(const float4 *)&qs[w * AF_RW + rr][4 * c4];
+                sc[rr] = fmaf(q4.x, k4.x, sc[rr]);
+                sc[rr] = fmaf(q4.y, k4.y, sc[rr]);
+                sc[rr] = fmaf(q4.z, k4.z, sc[rr]);
+                sc[rr] = fmaf(q4.w, k4.w, sc[rr]);
+            }
+        }
+        #pragma unroll
+        for (int rr = 0; rr < AF_RW; ++rr) {
+            const int ri = w * AF_RW + rr;
+            const bool ok = live[rr] && kp >= lo[rr] && kp <= qp[rr];
+            float s = -INFINITY;
+            if (ok) {
+                const int64_t d = qp[rr] - kp;
+                float b = 0.f;
+                if (d < ext) {
+                    const int dd = (int)(d - dmin);
+                    #pragma unroll
+                    for (int c = 0; c < AF_DR; ++c) {
+                        b = fmaf(rss[ri][c], pjs[c][dd], b);
+                    }
+                }
+                s = fmaf(sc[rr], scale, b);
+            }
+            float mx = s;
+            for (int o = 16; o > 0; o >>= 1) {
+                mx = fmaxf(mx, __shfl_xor_sync(RC_FULL_MASK, mx, o));
+            }
+            const float mn = fmaxf(m[rr], mx);
+            float p = 0.f, corr = 1.f;
+            if (mn != -INFINITY) {
+                p = ok ? expf(s - mn) : 0.f;
+                corr = m[rr] == -INFINITY ? 0.f : expf(m[rr] - mn);
+            }
+            float ls = p;
+            for (int o = 16; o > 0; o >>= 1) {
+                ls += __shfl_xor_sync(RC_FULL_MASK, ls, o);
+            }
+            l[rr] = l[rr] * corr + ls;
+            m[rr] = mn;
+            acc[rr][0] *= corr, acc[rr][1] *= corr, acc[rr][2] *= corr, acc[rr][3] *= corr;
+            ps[ri][lane] = p;
+        }
+        __syncthreads();
+        ink_af_store<AF_PK>(pf, kv);
+        if (kt0 + AF_KT <= kmax) {
+            ink_af_fetch(pf, K, kt0 + AF_KT, kmax, ring, kst, g);
+        }
+        __syncthreads();
+        /* P V: values 4 lane .. 4 lane + 3 */
+        #pragma unroll 4
+        for (int kk = 0; kk < AF_KT; ++kk) {
+            const float4 v4 = *(const float4 *)&kv[kk][4 * lane];
+            #pragma unroll
+            for (int rr = 0; rr < AF_RW; ++rr) {
+                const float pv = ps[w * AF_RW + rr][kk];
+                acc[rr][0] = fmaf(pv, v4.x, acc[rr][0]);
+                acc[rr][1] = fmaf(pv, v4.y, acc[rr][1]);
+                acc[rr][2] = fmaf(pv, v4.z, acc[rr][2]);
+                acc[rr][3] = fmaf(pv, v4.w, acc[rr][3]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int rr = 0; rr < AF_RW; ++rr) {
+        if (!live[rr]) {
+            continue;
+        }
+        const int ri = w * AF_RW + rr, jj = j0 + ri / G, h = g * G + ri % G;
+        const float sink = SK[(size_t)jj * nh + h];
+        const float M = fmaxf(m[rr], sink);
+        const float f = m[rr] == -INFINITY ? 0.f : expf(m[rr] - M);
+        const float L = l[rr] * f + expf(sink - M);
+        float4 o;
+        o.x = acc[rr][0] * f / L, o.y = acc[rr][1] * f / L, o.z = acc[rr][2] * f / L, o.w = acc[rr][3] * f / L;
+        *(float4 *)(out + ((size_t)jj * nh + h) * AF_HD + 4 * lane) = o;
+    }
+}
+template __global__ void k_ink_attn_f<3>(gp_rec const*, long const*);

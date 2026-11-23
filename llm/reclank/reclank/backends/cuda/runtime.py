@@ -158,6 +158,8 @@ def lib():
     L.rc_gpu_e3_linear_x16.argtypes = [vp, i, i, i, vp, i, vp]
     L.rc_gpu_topk.argtypes = [vp, i, i, i, ctypes.c_float, vp, vp, vp]
     L.rc_gpu_argmax_rows.argtypes = [vp, i, i, vp]
+    L.rc_gpu_sample_row.argtypes = [vp, i, ctypes.c_float, ctypes.c_float, ctypes.c_double, vp]
+    L.rc_gpu_spec_accept.argtypes = [vp, vp, i, i, ctypes.c_float, ctypes.c_float, vp, vp, vp]
     L.rc_gpu_embed_q4.argtypes = [vp, vp, vp, i, ctypes.c_float]
     L.rc_gpu_embed_q4_rows.argtypes = [vp, vp, vp, i, i, ctypes.c_float]
     L.rc_gpu_embed_bf12_rows.argtypes = [vp, vp, vp, i, i, ctypes.c_float]

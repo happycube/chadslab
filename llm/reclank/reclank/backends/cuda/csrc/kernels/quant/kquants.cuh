@@ -256,6 +256,42 @@ __device__ __forceinline__ void kq_bf12_dec16(uint4 L, uint4 H, int E, int h, ui
     }
 }
 
+/* The loads of the KQ_BF12 rows' helpers on Pascal, which the library builds with -dlcm=ca (global loads cached
+ * in L1 too). A record's pointers are generic to the compiler (di's select of the slot or the value), so a plain
+ * load is an LD: x of kq_bf12_fma16 then came from L2 for every row (-dlcm=ca does not reach an LD), and the
+ * rows' 16-byte words were slower than by LDG. Here x by ld.global.ca, the rows by ld.global.cg (L2 alone: each
+ * goes by once). The P6000, a token on Inkling's head of 200058 x 2304: 2.31 -> 2.05 ms. Volta and later keep
+ * the plain loads (L1 by default). */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+#define KQ_PASCAL_LD 1
+#else
+#define KQ_PASCAL_LD 0
+#endif
+__device__ __forceinline__ float4 kq_ldx4(const float4 *p)
+{
+#if KQ_PASCAL_LD
+    return __ldca(p);
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint4 kq_ldw16(const uint8_t *p)
+{
+#if KQ_PASCAL_LD
+    return __ldcg((const uint4 *)p);
+#else
+    return *(const uint4 *)p;
+#endif
+}
+__device__ __forceinline__ int kq_ldw1(const uint8_t *p)
+{
+#if KQ_PASCAL_LD
+    return __ldcg(p);
+#else
+    return *p;
+#endif
+}
+
 /* The sums of the 16 values of a KQ_BF12 row from column c (8 words of two
  * bfloat16 values) with the rows of x of NT tokens (t of them live): the
  * same order for each token, so a token alone (kq_row_part) and in a group
@@ -277,7 +313,7 @@ __device__ __forceinline__ void kq_bf12_fma16(const uint32_t *p, const float *x,
             float s = sum[j];
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                float4 a = x4[i];
+                float4 a = kq_ldx4(x4 + i);
                 s = fmaf(wv[4 * i], a.x, s);
                 s = fmaf(wv[4 * i + 1], a.y, s);
                 s = fmaf(wv[4 * i + 2], a.z, s);
@@ -305,9 +341,9 @@ __device__ __forceinline__ void kq_bf12_row(const uint8_t *w, const float *x, in
         for (int u = 0; u < BF12_U; ++u) {
             int c = c0 + u * 512 * nparts;
             if (c < cols) {
-                L[u] = *(const uint4 *)(w + c);
-                H[u] = *(const uint4 *)(w + cols + 16 * (c >> 5));
-                E[u] = w[cols + cols / 2 + (c >> 5)];
+                L[u] = kq_ldw16(w + c);
+                H[u] = kq_ldw16(w + cols + 16 * (c >> 5));
+                E[u] = kq_ldw1(w + cols + cols / 2 + (c >> 5));
             }
         }
         #pragma unroll

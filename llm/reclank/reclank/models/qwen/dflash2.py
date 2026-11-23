@@ -446,11 +446,16 @@ class DFlash2Drafter:
 
     def __init__(self, d):
         self.d = d
+        # (a drafter that samples its drafts, for rejection sampling: InklingDraftGPU)
+        self.samples = bool(getattr(d, "samples", False))
 
-    def draft(self, token, h, pos, n, eos_ids):
+    def draft(self, token, h, pos, n, eos_ids, **kw):
         if n <= 0:
             return []
-        return self.d.draft(None, token, pos, n, eos_ids)
+        return self.d.draft(None, token, pos, n, eos_ids, **kw)
+
+    def qrows(self):
+        return self.d.qrows()
 
     def observe(self, tokens, hidden, pos):
         pass

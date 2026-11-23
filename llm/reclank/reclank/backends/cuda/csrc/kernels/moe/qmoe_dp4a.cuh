@@ -129,13 +129,18 @@ __device__ __forceinline__ void kd_scale(const uint8_t *bsb, int n, int bk, int 
     }
 }
 
-/* A tile: out[m * ostride + n] for m < mcount (rows of x: xmap[m], or m)
- * and n0 <= n < n0 + 128 (n < rows) of w (rb bytes each), as kt_tile. */
-template <int F, int X2 = 0>
-__device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int cols,
+/* kt_tile_dp4a's work for the rows of x of NU slices of 16 (thread rows tg + 16 u, u < NU): a tile of
+ * mcount <= 16 NU rows (the experts' last tiles: Inkling's prompt groups' tiles were ~60% full, their rows past
+ * mcount computed and not written). With the int16 form of x and two scales a block (X2, SPLIT: NVX, NV4, Q6K)
+ * each row's words of w are read once for both planes, lo's dp4a chained onto 128 times hi's (the same exact isum),
+ * and each sum's float step taken at once (the same fmaf of each acc in the same order): the bits of the 64-row
+ * tile. The P6000, Inkling's gate and up on synthetic experts (~/scratch/pascal/ink/kd/bench.cu): 1.37x at 64% of
+ * the rows, 1.15x full. */
+template <int F, int X2, int NU>
+__device__ void kt_tile_dp4a_nu(const uint8_t *w, size_t rb, int rows, int n0, int cols,
                              const int8_t *xq, const float *xs, const float *xsum, const int *xmap,
                              int mcount, float *out, size_t ostride, uint8_t *sm,
-                             const int8_t *xl = NULL)
+                             const int8_t *xl)
 {
     constexpr bool SPLIT = kt_split(F);
     constexpr bool MN = F == KT_Q51 || F == KT_Q4K || F == KD_Q5K;
@@ -149,9 +154,9 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
     /* KT_Q4X, KT_Q40: a last step of fewer than 4 blocks (cols a multiple of 32) */
     constexpr bool PART = F == KT_Q4X || F == KT_Q40;
     const int nb = cols / 32, steps = PART ? (cols + KT_K - 1) / KT_K : cols / KT_K;
-    float acc[4][8];
+    float acc[NU][8];
     #pragma unroll
-    for (int u = 0; u < 4; ++u) {
+    for (int u = 0; u < NU; ++u) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             acc[u][i] = 0.f;
@@ -165,7 +170,7 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
         const int k0 = st * KT_K;
         const int nbk = PART ? min(4, nb - k0 / 32) : 4;
         /* the step: x, its scales, the raw rows of w (as kt_tile) */
-        for (int e = tid; e < KD_BM * KT_K / 16; e += blockDim.x) {
+        for (int e = tid; e < 16 * NU * KT_K / 16; e += blockDim.x) {
             int m = e / (KT_K / 16), kk = (e % (KT_K / 16)) * 16;
             if (!PART || kk < 32 * nbk) {
                 cp_async16(&as_[m][kk], xq + (size_t)xrow(m) * cols + k0 + kk);
@@ -174,7 +179,7 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
                 }
             }
         }
-        for (int e = tid; e < KD_BM * 4; e += blockDim.x) {
+        for (int e = tid; e < 16 * NU * 4; e += blockDim.x) {
             int m = e / 4, bk = e % 4;
             if (bk >= nbk) {
                 continue;
@@ -226,9 +231,9 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
             }
             __syncthreads();
             const int kk = bk * 32;
-            float s[4];
+            float s[NU];
             #pragma unroll
-            for (int u = 0; u < 4; ++u) {
+            for (int u = 0; u < NU; ++u) {
                 s[u] = ss[tg + 16 * u][bk];
             }
             /* the parts with a scale of their own: the block, or its two
@@ -237,9 +242,39 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
             constexpr int NH = SPLIT ? 2 : 1;
             #pragma unroll
             for (int hp = 0; hp < NH; ++hp) {
-                int isum[4][8];
+                int isum[NU][8];
+                if (X2 && SPLIT) {
+                    /* both planes from one load of each row's words: 128 (sum of hi) + (sum of lo), lo's dp4a
+                     * chained onto hi << 7 (exact: kt_tile_dp4a's isum) */
+                    int4 ah[NU], al[NU];
+                    #pragma unroll
+                    for (int u = 0; u < NU; ++u) {
+                        ah[u] = *(const int4 *)&as_[tg + 16 * u][kk + 16 * hp];
+                        al[u] = *(const int4 *)&as_[tg + 16 * u][KT_K + kk + 16 * hp];
+                    }
+                    const float *dd = hp ? sdh : sdl;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int4 b = *(const int4 *)&dw[rg + 16 * i][4 * hp];
+                        const float d = dd[rg + 16 * i];
+                        #pragma unroll
+                        for (int u = 0; u < NU; ++u) {
+                            int th = rc_dp4a(b.x, ah[u].x, 0);
+                            th = rc_dp4a(b.y, ah[u].y, th);
+                            th = rc_dp4a(b.z, ah[u].z, th);
+                            th = rc_dp4a(b.w, ah[u].w, th);
+                            int tl = rc_dp4a(b.x, al[u].x, th * 128);
+                            tl = rc_dp4a(b.y, al[u].y, tl);
+                            tl = rc_dp4a(b.z, al[u].z, tl);
+                            tl = rc_dp4a(b.w, al[u].w, tl);
+                            /* (the float step of the epilogue below, at once: the same fmaf of each acc) */
+                            acc[u][i] = fmaf((float)tl, s[u] * d, acc[u][i]);
+                        }
+                    }
+                    continue;
+                } else {
                 #pragma unroll
-                for (int u = 0; u < 4; ++u) {
+                for (int u = 0; u < NU; ++u) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         isum[u][i] = 0;
@@ -249,7 +284,7 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
                 for (int p = 0; p <= X2; ++p) {
                     if (X2 && p == 1) {
                         #pragma unroll
-                        for (int u = 0; u < 4; ++u) {
+                        for (int u = 0; u < NU; ++u) {
                             #pragma unroll
                             for (int i = 0; i < 8; ++i) {
                                 isum[u][i] *= 128;
@@ -258,16 +293,16 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
                     }
                     #pragma unroll
                     for (int hw = SPLIT ? hp : 0; hw < (SPLIT ? hp + 1 : 2); ++hw) {
-                        int4 a[4];
+                        int4 a[NU];
                         #pragma unroll
-                        for (int u = 0; u < 4; ++u) {
+                        for (int u = 0; u < NU; ++u) {
                             a[u] = *(const int4 *)&as_[tg + 16 * u][p * KT_K + kk + 16 * hw];
                         }
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             int4 b = *(const int4 *)&dw[rg + 16 * i][4 * hw];
                             #pragma unroll
-                            for (int u = 0; u < 4; ++u) {
+                            for (int u = 0; u < NU; ++u) {
                                 isum[u][i] = rc_dp4a(b.x, a[u].x, isum[u][i]);
                                 isum[u][i] = rc_dp4a(b.y, a[u].y, isum[u][i]);
                                 isum[u][i] = rc_dp4a(b.z, a[u].z, isum[u][i]);
@@ -276,12 +311,13 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
                         }
                     }
                 }
+                }
                 const float *dd = hp ? sdh : sdl;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     float d = dd[rg + 16 * i];
                     #pragma unroll
-                    for (int u = 0; u < 4; ++u) {
+                    for (int u = 0; u < NU; ++u) {
                         float f = X2 ? (float)isum[u][i] : i2f_exact(isum[u][i]);
                         acc[u][i] = fmaf(f, s[u] * d, acc[u][i]);
                     }
@@ -289,7 +325,7 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
             }
             if (MN) {
                 #pragma unroll
-                for (int u = 0; u < 4; ++u) {
+                for (int u = 0; u < NU; ++u) {
                     float su = ss[tg + 16 * u][4 + bk];
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -301,7 +337,7 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
         }
     }
     #pragma unroll
-    for (int u = 0; u < 4; ++u) {
+    for (int u = 0; u < NU; ++u) {
         int m = tg + 16 * u;
         if (m >= mcount) {
             continue;
@@ -313,6 +349,27 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
                 out[(size_t)m * ostride + n] = acc[u][i];
             }
         }
+    }
+}
+
+/* A tile: out[m * ostride + n] for m < mcount (rows of x: xmap[m], or m)
+ * and n0 <= n < n0 + 128 (n < rows) of w (rb bytes each), as kt_tile; by the slices of 16 rows the tile has
+ * (kt_tile_dp4a_nu). */
+template <int F, int X2 = 0>
+__device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int cols,
+                             const int8_t *xq, const float *xs, const float *xsum, const int *xmap,
+                             int mcount, float *out, size_t ostride, uint8_t *sm,
+                             const int8_t *xl = NULL)
+{
+    const int nu = (mcount + 15) / 16;
+    if (nu >= 4) {
+        kt_tile_dp4a_nu<F, X2, 4>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
+    } else if (nu == 3) {
+        kt_tile_dp4a_nu<F, X2, 3>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
+    } else if (nu == 2) {
+        kt_tile_dp4a_nu<F, X2, 2>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
+    } else {
+        kt_tile_dp4a_nu<F, X2, 1>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
     }
 }
 template <int F, int X2>

@@ -1038,44 +1038,52 @@ int rc_gpu_q6k_head(const void *w, const float *x, float *out, int rows, int col
                                           cdiv(rows, ROWS_PER_BLOCK));
 #define Q6K_M(NX, NB) k_q6k_head_m<NX, NB><<<grid, 32 * ROWS_PER_BLOCK, 0, gg_stream>>>(wb, x, out, rows, cols, cap, nx)
 #define Q6K_M1(NB) k_q6k_head_m1<NB><<<g1, 32 * ROWS_PER_BLOCK, 0, gg_stream>>>(wb, x, out, rows, cap)
+        /* (5 to 8 rows of x: a verify group of up to 7 drafts, unrolled as 2 to 4) */
+#define Q6K_M8(NB) do { if (nx == 5) Q6K_M(5, NB); else if (nx == 6) Q6K_M(6, NB); else if (nx == 7) Q6K_M(7, NB); \
+                        else Q6K_M(8, NB); } while (0)
         if (nb == 8) {
             if (nx == 1) Q6K_M1(8); else if (nx == 2) Q6K_M(2, 8); else if (nx == 3) Q6K_M(3, 8);
-            else if (nx == 4) Q6K_M(4, 8); else Q6K_M(0, 8);
+            else if (nx == 4) Q6K_M(4, 8); else if (nx <= 8) Q6K_M8(8); else Q6K_M(0, 8);
         } else if (nb == 11) {
             if (nx == 1) Q6K_M1(11); else if (nx == 2) Q6K_M(2, 11); else if (nx == 3) Q6K_M(3, 11);
-            else if (nx == 4) Q6K_M(4, 11); else Q6K_M(0, 11);
+            else if (nx == 4) Q6K_M(4, 11); else if (nx <= 8) Q6K_M8(11); else Q6K_M(0, 11);
         } else {
             if (nx == 1) Q6K_M1(16); else if (nx == 2) Q6K_M(2, 16); else if (nx == 3) Q6K_M(3, 16);
-            else if (nx == 4) Q6K_M(4, 16); else Q6K_M(0, 16);
+            else if (nx == 4) Q6K_M(4, 16); else if (nx <= 8) Q6K_M8(16); else Q6K_M(0, 16);
         }
 #undef Q6K_M
 #undef Q6K_M1
+#undef Q6K_M8
         CK(cudaGetLastError());
         return 0;
     }
     if ((nb == 8 || nb == 11 || nb == 16 || nb == 21) && ((uintptr_t)w & 15) == 0) {
-        /* 1 to 4 rows of x (a step, a verify group of MTP) with their own forms: the
+        /* 1 to 8 rows of x (a step, a verify group of MTP) with their own forms: the
          * form of any count kept 16 sums and took 14.1 ms for the 2 rows of a verify
          * group of Qwen3.6 on the GTX 1070, against 2.9 for one. (21 blocks: the 31B's
          * head, 5376 columns; k_q6k_head took it at 106 GB/s on the P6000, 10.9 ms a step) */
         const uint8_t *wb = (const uint8_t *)w;
 #define Q6K_S(NX, NB) k_q6k_head_s<NX, NB><<<grid, 32 * ROWS_PER_BLOCK, 0, gg_stream>>>(wb, x, out, rows, cols, cap, nx)
+        /* (5 to 8 rows of x, a verify group of up to 7 drafts: forms of their own too) */
+#define Q6K_S8(NB) do { if (nx == 5) Q6K_S(5, NB); else if (nx == 6) Q6K_S(6, NB); else if (nx == 7) Q6K_S(7, NB); \
+                        else Q6K_S(8, NB); } while (0)
         if (nb == 8) {
             if (nx == 1) Q6K_S(1, 8); else if (nx == 2) Q6K_S(2, 8); else if (nx == 3) Q6K_S(3, 8);
-            else if (nx == 4) Q6K_S(4, 8); else Q6K_S(0, 8);
+            else if (nx == 4) Q6K_S(4, 8); else if (nx <= 8) Q6K_S8(8); else Q6K_S(0, 8);
         } else if (nb == 11) {
             /* (the tied head of the Gemma 4 26B: cols 2816) */
             if (nx == 1) Q6K_S(1, 11); else if (nx == 2) Q6K_S(2, 11); else if (nx == 3) Q6K_S(3, 11);
-            else if (nx == 4) Q6K_S(4, 11); else Q6K_S(0, 11);
+            else if (nx == 4) Q6K_S(4, 11); else if (nx <= 8) Q6K_S8(11); else Q6K_S(0, 11);
         } else if (nb == 21) {
             /* (the tied head of the Gemma 4 31B: cols 5376) */
             if (nx == 1) Q6K_S(1, 21); else if (nx == 2) Q6K_S(2, 21); else if (nx == 3) Q6K_S(3, 21);
-            else if (nx == 4) Q6K_S(4, 21); else Q6K_S(0, 21);
+            else if (nx == 4) Q6K_S(4, 21); else if (nx <= 8) Q6K_S8(21); else Q6K_S(0, 21);
         } else {
             if (nx == 1) Q6K_S(1, 16); else if (nx == 2) Q6K_S(2, 16); else if (nx == 3) Q6K_S(3, 16);
-            else if (nx == 4) Q6K_S(4, 16); else Q6K_S(0, 16);
+            else if (nx == 4) Q6K_S(4, 16); else if (nx <= 8) Q6K_S8(16); else Q6K_S(0, 16);
         }
 #undef Q6K_S
+#undef Q6K_S8
         CK(cudaGetLastError());
         return 0;
     }
@@ -1172,8 +1180,10 @@ int rc_gpu_q4_head(const void *w, const float *x, float *out, int rows, int cols
     const uint8_t *wb = (const uint8_t *)w;
 #define Q4H(NXV, RV, UV) k_q4_head<NXV, RV, UV><<<dim3((unsigned)cdiv(rows, ROWS_PER_BLOCK * RV)), \
         32 * ROWS_PER_BLOCK, 0, gg_stream>>>(wb, x, out, rows, cols, cap, nx)
-    /* The rows of a decode step and of an MTP verify group (1 to 4) have
-     * their own kernels: the compiler then unrolls the loop over x. A warp
+    /* The rows of a decode step and of an MTP verify group (1 to 8) have
+     * their own kernels: the compiler then unrolls the loop over x (the loop
+     * of the generic form keeps its sums in local memory: 8 rows of the 12B
+     * head 9.2 ms on the 3090, unrolled 3.5). A warp
      * of a group does R rows of w, so that a load of x serves R rows. For the
      * 12B head (262144 x 3840) on an RTX 5060 Ti: 1.43, 1.58, 1.70, and
      * 1.89 ms for 1 to 4 rows of x, against 1.45, 1.93, 2.77, and 3.27 ms
@@ -1183,6 +1193,10 @@ int rc_gpu_q4_head(const void *w, const float *x, float *out, int rows, int cols
     case 2: Q4H(2, 2, 4); break;
     case 3: Q4H(3, 4, 1); break;
     case 4: Q4H(4, 4, 1); break;
+    case 5: Q4H(5, 4, 1); break;
+    case 6: Q4H(6, 4, 1); break;
+    case 7: Q4H(7, 4, 1); break;
+    case 8: Q4H(8, 4, 1); break;
     default: Q4H(0, 1, 1);
     }
 #undef Q4H
@@ -1258,6 +1272,37 @@ int rc_gpu_bf12_head(const void *w, const float *x, float *out, int rows, int co
 int rc_gpu_argmax_rows(const float *x, int rows, int vocab, int *out)
 {
     k_argmax_rows<<<rows, 1024, 0, gg_stream>>>(x, vocab, out);
+    CK(cudaGetLastError());
+    return 0;
+}
+
+/* One token of the row x (n logits, cap > 0: its softcap first) at the temperature t from the uniform u
+ * (k_sample_row: t <= 0 the best) into out (a device int). Device addresses; the call does not wait. */
+int rc_gpu_sample_row(const float *x, int n, float cap, float t, double u, int *out)
+{
+    if (n < 1) {
+        snprintf(gg_error, sizeof(gg_error), "rc_gpu_sample_row: n %d", n);
+        return -1;
+    }
+    k_sample_row<<<1, 1024, 0, gg_stream>>>(x, n, cap, t, u, out);
+    CK(cudaGetLastError());
+    return 0;
+}
+
+/* Rejection sampling of a speculative round (k_spec_stats, k_spec_accept): P the target's k + 1 rows of V logits, Q
+ * the drafter's k (before the softcap cap), in: the drafts (int32 [8]) then the uniforms (float64 [9], at byte 32),
+ * st float64 [2 (2 k + 1)], out int32 [2]: the drafts kept and the token after them. t > 0, 1 <= k <= 8. Device
+ * addresses; the call does not wait. */
+int rc_gpu_spec_accept(const float *P, const float *Q, int k, int V, float cap, float t, const void *in, double *st,
+                       int *out)
+{
+    if (k < 1 || k > 8 || !(t > 0.f) || V < 1) {
+        snprintf(gg_error, sizeof(gg_error), "rc_gpu_spec_accept: k %d, t %g, V %d", k, (double)t, V);
+        return -1;
+    }
+    k_spec_stats<<<2 * k + 1, 1024, 0, gg_stream>>>(P, Q, k, V, cap, t, st);
+    k_spec_accept<<<1, 1024, 0, gg_stream>>>(P, Q, k, V, cap, t, (const int *)in,
+                                             (const double *)((const char *)in + 32), st, out);
     CK(cudaGetLastError());
     return 0;
 }

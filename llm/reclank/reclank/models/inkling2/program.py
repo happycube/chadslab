@@ -54,7 +54,9 @@ FRING = 2 * GROUP_MAX
 class Config:
     """The fields of the machinery (gpu35, gpu38) and of the program."""
 
-    def __init__(self, src):
+    def __init__(self, src, passes=None):
+        """passes: the passes of the loop's layers (core_start .. core_end - 1; None: the checkpoint's
+        num_passes, 3). The same weights in each pass (HF's loop_num_passes)."""
         hf = src.hf
         self.family = "inkling2"
         self.H = self.hidden_size = self.moe_hidden = hf["hidden_size"]
@@ -76,7 +78,11 @@ class Config:
         self.logit_cap = hf["final_logit_softcapping"]
         self.block = hf["n_layers_per_attn_res_block"]
         lc = hf["loop_config"]
-        self.loop0, self.loop1, self.passes = lc["core_start"], lc["core_end"], lc["num_passes"]
+        self.loop0, self.loop1 = lc["core_start"], lc["core_end"]
+        self.passes0 = lc["num_passes"]
+        self.passes = int(passes) if passes else self.passes0
+        if self.passes < 1:
+            raise ValueError("Inkling 2 Mini: %d passes of the loop (1 at least)" % self.passes)
         self.full = [(i + 1) % 6 == 0 for i in range(self.L)]
         self.n_loop = self.loop1 - self.loop0
         self.n_visits = self.L + (self.passes - 1) * self.n_loop
@@ -177,12 +183,17 @@ class Inkling2Prog:
     rot_experts = False
     dense = "bf12"
 
-    def __init__(self, path, drafter=False):
-        """drafter: the drafter's tensors and fields too (cfg.dspark; the programs then write its context)."""
+    def __init__(self, path, drafter=False, passes=None):
+        """drafter: the drafter's tensors and fields too (cfg.dspark; the programs then write its context).
+        passes: the passes of the loop (Config; None: the checkpoint's)."""
         import json
         self.path = os.path.expanduser(path)
         self.g = Inkling2Source(self.path, drafter=drafter)
-        self.cfg = Config(self.g)
+        self.cfg = Config(self.g, passes)
+        if drafter and self.cfg.passes != self.cfg.passes0:
+            # (its taps are visits of the checkpoint's passes: 5, 23, 41 and the last, 48)
+            raise ValueError("Inkling 2 Mini: the drafter needs the checkpoint's %d passes of the loop, not %d" % (
+                self.cfg.passes0, self.cfg.passes))
         if drafter:
             self.cfg.dspark = DSparkCfg(json.load(open(os.path.join(self.path, "config.json")))["mtp_config"])
         self.n_layers = self.cfg.L

@@ -94,10 +94,48 @@ __global__ void __launch_bounds__(32 * KQ_SPLIT) k_kq_linear_split_bf16(const gp
  * RECLANK_GPU_BF12_TC=0 and groups of 9 to 16 tokens: k_kq_bf12_tc takes
  * 1 to 8 (the same time for 1 and for 4 tokens, below bfloat16). */
 #define BF12_MINB 8         /* blocks of KQ_RPB warps an SM for a token: at most 64 registers */
+/* The lanes of a warp for each KQ_BF12 row of k_kq_linear_bf12 (_n): 32, or cols / 16 when a row has fewer
+ * than 512 columns in a power of two of 16s (the warp then takes 32 / lanes rows; Inkling's message gates'
+ * 2304 x 64 kept 4 of 32 lanes busy, 27 GB/s on the P6000). Each lane sums its 16 values as kq_bf12_row's
+ * lane does, and the lanes of a row add in the order of the 32's reduction (whose other lanes add zeros):
+ * the same bits. */
+__host__ __device__ __forceinline__ int bf12_lanes(int cols)
+{
+    const int n = cols / 16;
+    return (cols % 32 == 0 && n >= 2 && n < 32 && (n & (n - 1)) == 0) ? n : 32;
+}
+/* the rows of a block of k_kq_linear_bf12 (_n) */
+__host__ __device__ __forceinline__ int bf12_rpb(int cols)
+{
+    return KQ_RPB * (32 / bf12_lanes(cols));
+}
 template <int NT>
 __global__ void __launch_bounds__(32 * KQ_RPB, NT == 1 ? BF12_MINB : 1) k_kq_linear_bf12(const gp_rec *r, const int64_t *e);
 template <int NT>
 __global__ void __launch_bounds__(32 * KQ_RPB, NT == 1 ? BF12_MINB : 1) k_kq_linear_bf12_n(const gp_rec *r0,
                                                                                           const int64_t *e, int n);
+/* The blocks an SM of k_kq_linear_bf12_r and _rn: on Pascal 4 (128 registers, 16 warps; a record's operands
+ * took 143 for 8 tokens, 3 blocks, and Inkling's head of 200058 x 2304 for 7 tokens 6.8 -> 3.9 ms on the P6000) */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+#define BF12_R_MINB 4
+#else
+#define BF12_R_MINB 1
+#endif
 template <int NT, int R>
-__global__ void __launch_bounds__(32 * KQ_RPB, 1) k_kq_linear_bf12_r(const gp_rec *r, const int64_t *e);
+__global__ void __launch_bounds__(32 * KQ_RPB, BF12_R_MINB) k_kq_linear_bf12_r(const gp_rec *r, const int64_t *e);
+/* the rows a warp of k_kq_linear_bf12_rn's records of BF12_RW_ROWS rows or more of 512 columns or more (fewer
+ * rows keep a warp a row: Inkling's 3 message gates of 64 x 2304 in 12 blocks of 16 rows took 37.7 us, in 48 of
+ * 4 rows 22), and the rows of its blocks */
+#define BF12_RW 4
+#define BF12_RW_ROWS 1024
+__host__ __device__ __forceinline__ int bf12_rn_rw(int rows, int cols)
+{
+    return bf12_lanes(cols) == 32 && rows >= BF12_RW_ROWS;
+}
+__host__ __device__ __forceinline__ int bf12_rn_rpb(int rows, int cols)
+{
+    return bf12_rn_rw(rows, cols) ? KQ_RPB * BF12_RW : bf12_rpb(cols);
+}
+template <int NT>
+__global__ void __launch_bounds__(32 * KQ_RPB, BF12_R_MINB) k_kq_linear_bf12_rn(const gp_rec *r0, const int64_t *e,
+                                                                           int n);

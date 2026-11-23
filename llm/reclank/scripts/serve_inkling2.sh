@@ -1,11 +1,11 @@
 #!/bin/bash
 # Inkling 2 Mini (thinkingmachines/Inkling-2-Mini, its checkpoint directory) through the OpenAI-compatible
-# server on the GPU: every expert on the card (docs/INKLING2_PLAN.md), text only for now. A reclank server
-# already on the port is stopped first (so this is also the restart).
+# server on the GPU: every expert on the card, text and images (docs/INKLING2.md). A reclank server already
+# on the port is stopped first (so this is also the restart). The longest context on a 24 GB card: --ctx 131072.
 #
 #     scripts/serve_inkling2.sh                              # in the foreground on 127.0.0.1:8080
 #     HOST=0.0.0.0 KEY=secret scripts/serve_inkling2.sh -d   # detached: waits until it serves
-#     scripts/serve_inkling2.sh -d --ctx 65536               # other arguments go to the server
+#     scripts/serve_inkling2.sh -d --ctx 131072              # other arguments go to the server
 #
 # INKLING     the checkpoint directory (default ~/models/Inkling-2-Mini)
 # HOST PORT   127.0.0.1, 8080

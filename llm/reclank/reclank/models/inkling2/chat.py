@@ -76,6 +76,8 @@ class InklingTok:
 
     def apply_chat_template(self, messages, add_generation_prompt=True, thinking=None, tools=None,
                             empty_thought_block=True, effort=None, preserve=None):
+        # OpenAI's "developer" role (newer clients) as "system": the template knows no other (deepseek41's rule)
+        messages = [dict(m, role="system") if m.get("role") == "developer" else m for m in messages]
         return self.template.render(messages=messages, tools=tools or None,
                                     reasoning_effort=effort if effort is not None else "none")
 

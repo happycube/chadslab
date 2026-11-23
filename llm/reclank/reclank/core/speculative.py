@@ -94,9 +94,14 @@ class RowPicker:
     def __init__(self, target, x, pick):
         self.target, self.x, self.pick = target, x, pick
         self.logits = self.picks = self.sparse = None
+        self.dev_row = None
         if pick is greedy_pick or getattr(pick, "greedy", False):
             if hasattr(target, "argmax_rows"):
                 self.picks = target.argmax_rows(x)
+        elif x == 1 and getattr(target, "row_dev", False) and hasattr(pick, "sparse_k"):
+            # a round of no drafts: the row stays on the device (Inkling's DevLogits), the Sampler's token there
+            # as in the plain decode (or the whole row when its settings need it)
+            self.dev_row = target.logits_dev()
         elif (hasattr(pick, "sparse_k") and hasattr(target, "logits_topk")
               and os.environ.get("RECLANK_SPARSE", "1") != "0"):
             k = pick.sparse_k()
@@ -118,6 +123,8 @@ class RowPicker:
         return self.pick.fixed(t) if hasattr(self.pick, "fixed") else t
 
     def _token(self, j):
+        if self.dev_row is not None:
+            return self.pick(self.dev_row)
         if self.picks is not None:
             t = int(self.picks[j])
             if hasattr(self.pick, "accept"):
@@ -160,17 +167,26 @@ class AdaptiveDrafts:
     of k + 1 rows and the drafter's observe): the median of its last COST_N rounds; a count with
     fewer than COST_MIN is tried first (its first round builds its programs: the median drops
     it). A count no recent round took keeps its old time (a shorter context): it is tried again
-    and measured anew."""
+    and measured anew.
+
+    0 in ks: a round of no drafts (a plain step, 1 token) is a choice too, for a drafter whose
+    verify costs much of a step a draft (Inkling: a token's 8 of 128 experts are seldom
+    another's). Such rounds tell nothing of the acceptance, so the counts keep their rates (the
+    old rounds weigh less, down to one round's weight); after PROBE[0] of them in a row a round
+    takes the best count of drafts again (the text may have changed), and each probe that
+    leads back to no drafts doubles the wait, up to PROBE[1]."""
 
     DECAY, COST_N, COST_MIN, PRIOR = 0.85, 9, 3, 2.0 / 3.0
+    PROBE = (16, 64)
 
     def __init__(self, ks, start=None):
-        self.ks = sorted({int(k) for k in ks if int(k) > 0})
+        self.ks = sorted({int(k) for k in ks if int(k) >= 0})
         self.start = start if start in self.ks else self.ks[-1]
         top = self.ks[-1] + 1
         self.reach, self.hit = np.zeros(top), np.zeros(top)
         self.times = {k: [] for k in self.ks}
         self.last = self.start
+        self.zeros, self.probe = 0, self.PROBE[0]
 
     def __repr__(self):
         return "AdaptiveDrafts(%s)" % ", ".join(map(str, self.ks))
@@ -196,21 +212,54 @@ class AdaptiveDrafts:
         todo = [k for k in self.ks if len(self.times[k]) < self.COST_MIN]
         if todo:
             self.last = self.start if self.start in todo else todo[0]
+            return self.last
+        a = self.accept()
+        best = max(self.ks, key=lambda k: self.rate(k, a))
+        if best == 0 and len(self.ks) > 1:
+            self.zeros += 1
+            if self.zeros > self.probe:
+                # (a probe: the best count of drafts)
+                best = max(self.ks[1:], key=lambda k: self.rate(k, a))
+                self.zeros = 0
+                self.probe = min(2 * self.probe, self.PROBE[1])
         else:
-            a = self.accept()
-            self.last = max(self.ks, key=lambda k: self.rate(k, a))
+            # (drafts by their rate: the wait starts over)
+            self.zeros, self.probe = 0, self.PROBE[0]
+        self.last = best
         return self.last
 
     def update(self, k, kept, seconds):
         """A round of k drafts kept kept of them in seconds."""
-        self.reach *= self.DECAY
-        self.hit *= self.DECAY
+        if k > 0 or self.reach[1] * self.DECAY >= 1.0:
+            self.reach *= self.DECAY
+            self.hit *= self.DECAY
         self.reach[1:min(kept + 1, k) + 1] += 1
         self.hit[1:kept + 1] += 1
         if k in self.times:
             t = self.times[k]
             t.append(seconds)
             del t[:-self.COST_N]
+
+
+# RECLANK_MTP_REJECT=0: a sampled request keeps the exact rule (a draft stays when it is the token of the
+# plain decode's sampler) where rejection sampling could run (reject_temp)
+MTP_REJECT = os.environ.get("RECLANK_MTP_REJECT", "1") != "0"
+
+
+def reject_temp(target, drafter, pick):
+    """The temperature of rejection sampling for these, or 0.0 (the exact rule): a target with accept_sampled, a
+    drafter that samples (both with samples true), and a Sampler of the temperature alone (above 0; no top_k, top_p, min_p,
+    penalties, nor in_set)."""
+    if not (MTP_REJECT and getattr(target, "samples", False) and getattr(drafter, "samples", False)):
+        return 0.0
+    t = float(getattr(pick, "temperature", 0.0) or 0.0)
+    if (t <= 0.0 or getattr(pick, "greedy", True) or not hasattr(pick, "rng")
+            or getattr(pick, "top_k", None) is not None or getattr(pick, "top_p", None) is not None
+            or getattr(pick, "min_p", None) is not None or getattr(pick, "mtp_accept", "exact") != "exact"
+            or getattr(pick, "repetition_penalty", None) not in (None, 1.0)
+            or getattr(pick, "presence_penalty", None) or getattr(pick, "frequency_penalty", None)):
+        return 0.0
+    return t
 
 
 def stream(target, drafter, nxt, h, pos, n_draft, pick, eos_ids=(), max_new_tokens=1 << 30,
@@ -227,13 +276,19 @@ def stream(target, drafter, nxt, h, pos, n_draft, pick, eos_ids=(), max_new_toke
     the settings allowed), and the seconds of the drafts and the verifies.
 
     A round ends at an EOS token or at max_new_tokens, also inside the kept
-    drafts: the target then keeps the rows of the tokens up to there."""
+    drafts: the target then keeps the rows of the tokens up to there.
+
+    With reject_temp (a sampled request of the temperature alone, a drafter that samples): the drafter samples
+    its drafts (a seed of pick.rng a round), and the target keeps draft j with the probability min(1, p/q) of
+    the two distributions, then samples the token after the kept ones from max(0, p - q) (or p after all of
+    them): the tokens have the distribution of the plain decode, not its samples (Leviathan et al.)."""
     st = stats if stats is not None else {}
     for key in ("steps", "drafts", "accepted", "in_set"):
         st.setdefault(key, 0)
     for key in ("draft_s", "verify_s"):
         st.setdefault(key, 0.0)
     adapt = n_draft if isinstance(n_draft, AdaptiveDrafts) else None
+    rtemp = reject_temp(target, drafter, pick)
     emitted = 0
     try:
         while True:
@@ -245,7 +300,10 @@ def stream(target, drafter, nxt, h, pos, n_draft, pick, eos_ids=(), max_new_toke
             if room is not None:
                 k = min(k, room(pos))
             t0 = time.perf_counter()
-            d = drafter.draft(nxt, h, pos, k, eos_ids) if k > 0 else []
+            if k > 0 and rtemp > 0.0:
+                d = drafter.draft(nxt, h, pos, k, eos_ids, temp=rtemp, seed=int(pick.rng.integers(1 << 63)))
+            else:
+                d = drafter.draft(nxt, h, pos, k, eos_ids) if k > 0 else []
             t1 = time.perf_counter()
             batch = [nxt] + d
             if hasattr(target, "verify_co"):
@@ -256,7 +314,18 @@ def stream(target, drafter, nxt, h, pos, n_draft, pick, eos_ids=(), max_new_toke
             # Row j gives the token after batch[j]: a kept draft, or the pick
             # there (the last token of the round).
             out, stop, kept = [], False, 0
-            for j in range(len(d) + 1):
+            if rtemp > 0.0 and d:
+                na, last = target.accept_sampled(drafter, d, rtemp, pick.rng.random(len(d) + 1))
+                for j, t in enumerate(list(d[:na]) + [last]):
+                    pick.accept(t)
+                    t2 = rp._fixed(t)       # (a guard may put another token there: the round ends)
+                    out.append(t2)
+                    if t2 in eos_ids or emitted + len(out) >= max_new_tokens:
+                        stop = True
+                        break
+                    if t2 != t:
+                        break
+            for j in range(len(d) + 1) if not (rtemp > 0.0 and d) else ():
                 if in_set and j < len(d) and rp.draft_ok(j, d[j]):
                     pick.accept(d[j])
                     t = rp._fixed(d[j])     # (a guard may put another token there)
@@ -351,6 +420,10 @@ class QwenTarget:
         self.coop = coop        # the runs go to the scheduler of the lanes (DeviceOp)
         self.n = 0
         self.H = None
+        # (rejection sampling of sampled drafts: a device with spec_accept, Inkling2GPU)
+        self.samples = hasattr(dev, "spec_accept")
+        # (a step's row on the device for the Sampler: logits_dev, Inkling2GPU)
+        self.row_dev = hasattr(dev, "logits_dev")
 
     def verify(self, tokens, pos, pick):
         if len(tokens) > 1:
@@ -377,6 +450,16 @@ class QwenTarget:
 
     def logits(self, x):
         return np.asarray(self.dev.logits(rows=x)).reshape(x, -1)
+
+    def logits_dev(self):
+        return self.dev.logits_dev()
+
+    def accept_sampled(self, drafter, drafts, temp, u):
+        """Rejection sampling of the last verify group (dev.spec_accept against drafter.qrows()): (the drafts
+        kept, the token after them)."""
+        q, n = drafter.qrows()
+        assert n >= len(drafts)
+        return self.dev.spec_accept(q, list(drafts), temp, u)
 
     def commit(self, tokens, n, pos):
         if self.n > 1:

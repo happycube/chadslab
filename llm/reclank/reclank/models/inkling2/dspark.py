@@ -12,8 +12,11 @@ THIRD_PARTY_NOTICES.md. The float32 NumPy reference:
 - A draft from the anchor (the target's last token, at p0 = the positions it has run): the block [the anchor's
   embedding (the target's, after embed_norm), mask_embed x 7] at p0 .. p0 + 7 through 3 Qwen3 layers (24 query
   heads over 8 key heads of 128, q and k norms, NEOX rope of theta 1e6, SwiGLU of 9216). Layer 1 (full) attends
-  the whole context and the whole block (not causal); layers 0 and 2 (local) the context keys within 1024 of the
-  block's start and the block causally. The final norm gives h.
+  the whole context and the whole block (not causal); layers 0 and 2 (local) the 1024 context positions before
+  the block's start and the whole block (not causal either: vLLM's Inkling2 DSpark, vllm/models/inkling2/nvidia/
+  dspark.py, "bidirectional block attention ... local layers see sliding_window_size positions before the block
+  start", and llama.cpp's; SGLang's DFlash defaults made a sliding layer causal: local_causal=True, with 1023
+  positions). The final norm gives h.
 - The Markov head, for rows i = 1 .. 7 in order (row i drafts the token at p0 + i; sample_from_anchor off):
   inputs [state, markov_w1[prev], h_i, f_rnn] (prev: the anchor, then the last draft; f_rnn: the taps of the
   last position run mixed with softmax(fuse_weight)[3] and the head's dflare_norm; state starts at 0);
@@ -58,9 +61,10 @@ class InklingDSpark:
     """The NumPy reference: taps(positions, rows) the target's taps; draft(anchor, p0) 7 drafts. embed(ids): the
     target's normed embedding rows; unembed: the target's head [vocab, hidden] (float32)."""
 
-    def __init__(self, path, embed, unembed, embed_norm=True, markov_hidden="h", local_causal=True, markov=True):
+    def __init__(self, path, embed, unembed, embed_norm=True, markov_hidden="h", local_causal=False, markov=True):
         """(the variants of scripts/inkling2_dspark_reference.py: markov_hidden "h" (after the final norm) or "x"
-        (before it); local_causal: the local layers causal in the block; markov False: the base logits only)"""
+        (before it); local_causal: the local layers causal in the block, over the 1023 positions before it (the
+        reading of SGLang's defaults before vLLM's code); markov False: the base logits only)"""
         self.markov_hidden, self.local_causal, self.markov = markov_hidden, local_causal, markov
         path = os.path.expanduser(path)
         cfg = json.load(open(os.path.join(path, "config.json")))
@@ -125,9 +129,10 @@ class InklingDSpark:
         sc = np.einsum("hqd,hkd->hqk", q, K) / math.sqrt(self.hd)
         ok = np.ones((B, n + B), bool)
         if i in self.local:
-            # the context keys within the window of the block's start (window_anchor_at_start), the block causal
+            # the context keys of the window before the block's start (window_anchor_at_start): 1024 positions (1023
+            # and the block causal with local_causal)
             kpos = np.arange(n)
-            ok[:, :n] = (p0 - kpos) < self.window
+            ok[:, :n] = (p0 - kpos) < self.window if self.local_causal else (p0 - kpos) <= self.window
             if self.local_causal:
                 ok[:, n:] = np.tril(np.ones((B, B), bool))
         sc = np.where(ok[None], sc, -np.inf)

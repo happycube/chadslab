@@ -1,15 +1,15 @@
 #include "rc_all.cuh"
-/* W rows of rb bytes (rows x cols), X t x cols, O t x rows */
+/* The tile of rows r0 .. r0 + KF_BM - 1 and tokens j0 .. j0 + BN - 1: W rows of rb bytes (rows x cols), X t x
+ * cols, O t x rows (k_kq_gemm_f, k_kq_gemm_f_n) */
 template <class DQ, int BN, bool IQG>
-__global__ void __launch_bounds__(256, 2) k_kq_gemm_f(const uint8_t *W, size_t rb, int rows, int cols, const float *X,
-                                                    int t, float *O)
+__device__ __forceinline__ void kf_tile(const uint8_t *W, size_t rb, int rows, int cols, const float *X, int t, float *O,
+                                        int r0, int j0)
 {
     constexpr int KTN = BN / 16, KXL = BN * KF_BK / 256;      /* a thread's tokens; its x of a step */
     __shared__ __align__(16) float Ws[2][KF_BK][KF_LD];
     __shared__ __align__(16) float Xs[2][KF_BK][BN + 4];
     __shared__ uint64_t kf_grid[IQG ? 256 : 1];
     const int tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
-    const int r0 = blockIdx.x * KF_BM, j0 = blockIdx.y * BN;
     if (IQG) {
         kf_grid[tid] = nm_iq2_grid[tid];
     }
@@ -120,6 +120,45 @@ __global__ void __launch_bounds__(256, 2) k_kq_gemm_f(const uint8_t *W, size_t r
             }
         }
     }
+}
+
+template <class DQ, int BN, bool IQG>
+__global__ void __launch_bounds__(256, 2) k_kq_gemm_f(const uint8_t *W, size_t rb, int rows, int cols, const float *X,
+                                                    int t, float *O)
+{
+    kf_tile<DQ, BN, IQG>(W, rb, rows, cols, X, t, O, blockIdx.x * KF_BM, blockIdx.y * BN);
+}
+
+/* k_kq_gemm_f of bt.n independent products of t tokens in one launch: block x is row block x - b0[k] of product k
+ * (each tile k_kq_gemm_f's: the same bits) */
+template <class DQ, int BN, bool IQG>
+__global__ void __launch_bounds__(256, 2) k_kq_gemm_f_n(const kf_batch bt, int t)
+{
+    int k = 0;
+    while (k + 1 < bt.n && (int)blockIdx.x >= bt.b0[k + 1]) {
+        ++k;
+    }
+    kf_tile<DQ, BN, IQG>(bt.w[k], (size_t)bt.rb[k], bt.rows[k], bt.cols[k], bt.x[k], t, bt.o[k],
+                         ((int)blockIdx.x - bt.b0[k]) * KF_BM, blockIdx.y * BN);
+}
+
+int kq_gemm_f_batch(int type, const kf_batch &bt, int t, cudaStream_t s)
+{
+    if (type != KQ_BF12 || bt.n < 1 || bt.n > KF_NB) {
+        return 1;
+    }
+    for (int k = 0; k < bt.n; ++k) {
+        if (bt.cols[k] % 32 != 0) {
+            return 1;
+        }
+    }
+    const unsigned nb = (unsigned)bt.b0[bt.n];
+    if (kf_bn64((int)nb, t)) {
+        k_kq_gemm_f_n<kf_bf12, 64, false><<<dim3(nb, (unsigned)((t + 63) / 64)), 256, 0, s>>>(bt, t);
+    } else {
+        k_kq_gemm_f_n<kf_bf12, 128, false><<<dim3(nb, (unsigned)((t + 127) / 128)), 256, 0, s>>>(bt, t);
+    }
+    return 0;
 }
 
 int kq_gemm_f_launch(int type, const float *x, const uint8_t *w, size_t rb, int rows, int cols, int t,

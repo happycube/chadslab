@@ -379,6 +379,237 @@ template __global__ void k_bf12_head<4, 4>(const uint8_t *, const float *, float
 template __global__ void k_bf12_head<8, 4>(const uint8_t *, const float *, float *, int, int, float, int);
 template __global__ void k_bf12_head<16, 2>(const uint8_t *, const float *, float *, int, int, float, int);
 
+/* One token of the row x (n logits; cap > 0: cap tanh(x / cap) first, the host's softcap) for the sampler of a
+ * step at the temperature t alone (reclank.core.sampling Sampler: no top_k, top_p, min_p or penalties), from
+ * the host's uniform u in [0, 1): the first i at which the running sum of exp((v_i - max) / t) passes u times
+ * the whole sum, the inverse CDF of rng.choice on the same draw (the token as the host's but at a near tie of
+ * the rounding). t <= 0: the best (at an equal value the lower index, as np.argmax). One block of 1024
+ * threads, each a contiguous part of the row: the max, the parts' sums (float32) and their scan (float64),
+ * then the part that holds u times the sum goes through its values again, in the same order. */
+__global__ void k_sample_row(const float *x, int n, float cap, float t, double u, int *out)
+{
+    __shared__ float bm[1024];
+    __shared__ int bi[1024];
+    __shared__ double bs[1024];
+    const int T = blockDim.x, j = threadIdx.x;
+    const int per = (n + T - 1) / T, i0 = min(n, j * per), i1 = min(n, i0 + per);
+    float m = -INFINITY;
+    int b = n;
+    for (int i = i0; i < i1; ++i) {
+        const float v = cap > 0.f ? cap * tanhf(x[i] / cap) : x[i];
+        if (v > m) {
+            m = v;
+            b = i;
+        }
+    }
+    bm[j] = m;
+    bi[j] = b;
+    __syncthreads();
+    for (int s2 = T / 2; s2 > 0; s2 >>= 1) {
+        if (j < s2) {
+            const float ov = bm[j + s2];
+            const int oi = bi[j + s2];
+            if (ov > bm[j] || (ov == bm[j] && oi < bi[j])) {
+                bm[j] = ov;
+                bi[j] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    const int best = bi[0] < n ? bi[0] : 0;
+    if (!(t > 0.f)) {
+        if (j == 0) {
+            out[0] = best;
+        }
+        return;
+    }
+    const float mx = bm[0], it = 1.f / t;
+    float sum = 0.f;
+    for (int i = i0; i < i1; ++i) {
+        const float v = cap > 0.f ? cap * tanhf(x[i] / cap) : x[i];
+        sum += expf((v - mx) * it);
+    }
+    bs[j] = (double)sum;
+    if (j == 0) {
+        out[0] = best;      /* (u times the sum rounded to the sum: no part holds it) */
+    }
+    __syncthreads();
+    for (int off = 1; off < T; off <<= 1) {
+        const double add = j >= off ? bs[j - off] : 0.0;
+        __syncthreads();
+        bs[j] += add;
+        __syncthreads();
+    }
+    const double target = u * bs[T - 1], excl = j ? bs[j - 1] : 0.0;
+    if (bs[j] > target && excl <= target) {
+        float acc = 0.f;
+        int pick = i1 - 1;
+        for (int i = i0; i < i1; ++i) {
+            const float v = cap > 0.f ? cap * tanhf(x[i] / cap) : x[i];
+            acc += expf((v - mx) * it);
+            if (excl + (double)acc > target) {
+                pick = i;
+                break;
+            }
+        }
+        out[0] = pick;
+    }
+}
+
+/* Rejection sampling of a speculative round (Leviathan et al.; vLLM's "standard"): the target's rows P [k + 1, V]
+ * and the drafter's Q [k, V] (logits before the softcap cap), the drafts d[k] sampled from softmax(softcap(Q_j) / t).
+ * k_spec_stats: block b < k + 1 row P_b, else Q_{b - k - 1}: the max of the capped row and the sum of
+ * exp((s - max) / t) (float64), into st[2 b], st[2 b + 1]. k_spec_accept (one block of 1024): draft j stays while
+ * u[j] q_j(d_j) < p_j(d_j); at the first that does not (n), the token from max(0, p_n - q_n), else (n = k) from p_k,
+ * by the inverse CDF at u[k] over the contiguous parts of the threads (k_sample_row's form); out = [n, token]. */
+__device__ __forceinline__ float spec_cap(float v, float cap)
+{
+    return cap > 0.f ? cap * tanhf(v / cap) : v;
+}
+
+__global__ void __launch_bounds__(1024) k_spec_stats(const float *P, const float *Q, int k, int V, float cap,
+                                                     float t, double *st)
+{
+    __shared__ float bm[32];
+    __shared__ double bs[32];
+    const int b = blockIdx.x;
+    const float *x = b <= k ? P + (size_t)b * V : Q + (size_t)(b - k - 1) * V;
+    float m = -INFINITY;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        m = fmaxf(m, spec_cap(x[i], cap));
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(RC_FULL_MASK, m, o));
+    }
+    if (threadIdx.x % 32 == 0) {
+        bm[threadIdx.x / 32] = m;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        m = threadIdx.x < (int)(blockDim.x / 32) ? bm[threadIdx.x] : -INFINITY;
+        for (int o = 16; o > 0; o >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(RC_FULL_MASK, m, o));
+        }
+        if (threadIdx.x == 0) {
+            bm[0] = m;
+        }
+    }
+    __syncthreads();
+    const float mx = bm[0], it = 1.f / t;
+    double sum = 0.0;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        sum += (double)expf((spec_cap(x[i], cap) - mx) * it);
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        sum += __shfl_xor_sync(RC_FULL_MASK, sum, o);
+    }
+    __syncthreads();
+    if (threadIdx.x % 32 == 0) {
+        bs[threadIdx.x / 32] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (int)(blockDim.x / 32); ++w) {
+            tot += bs[w];
+        }
+        st[2 * b] = (double)mx;
+        st[2 * b + 1] = tot;
+    }
+}
+
+__global__ void __launch_bounds__(1024) k_spec_accept(const float *P, const float *Q, int k, int V, float cap,
+                                                      float t, const int *d, const double *u, const double *st,
+                                                      int *out)
+{
+    __shared__ int sn, smode;
+    __shared__ double bs[1024];
+    const float it = 1.f / t;
+    if (threadIdx.x == 0) {
+        int n = k;
+        for (int j = 0; j < k; ++j) {
+            const int dj = d[j];
+            const double p = (double)expf((spec_cap(P[(size_t)j * V + dj], cap) - (float)st[2 * j]) * it) /
+                             st[2 * j + 1];
+            const double q = (double)expf((spec_cap(Q[(size_t)j * V + dj], cap) - (float)st[2 * (k + 1 + j)]) * it) /
+                             st[2 * (k + 1 + j) + 1];
+            if (!(u[j] * q < p)) {
+                n = j;
+                break;
+            }
+        }
+        sn = n;
+        smode = n < k;      /* 1: the residual of row n; 0: p_n */
+    }
+    __syncthreads();
+    const int n = sn, T = blockDim.x, j = threadIdx.x;
+    const float *pr = P + (size_t)n * V;
+    const float *qr = n < k ? Q + (size_t)n * V : NULL;
+    const float pm = (float)st[2 * n], qm = n < k ? (float)st[2 * (k + 1 + n)] : 0.f;
+    const double ps = st[2 * n + 1], qs = n < k ? st[2 * (k + 1 + n) + 1] : 1.0;
+    const int per = (V + T - 1) / T, i0 = min(V, j * per), i1 = min(V, i0 + per);
+    for (int pass = 0; pass < 2; ++pass) {
+        const int mode = smode;
+        double sum = 0.0;
+        for (int i = i0; i < i1; ++i) {
+            const double p = (double)expf((spec_cap(pr[i], cap) - pm) * it) / ps;
+            sum += mode ? fmax(0.0, p - (double)expf((spec_cap(qr[i], cap) - qm) * it) / qs) : p;
+        }
+        bs[j] = sum;
+        __syncthreads();
+        for (int off = 1; off < T; off <<= 1) {
+            const double add = j >= off ? bs[j - off] : 0.0;
+            __syncthreads();
+            bs[j] += add;
+            __syncthreads();
+        }
+        const double total = bs[T - 1];
+        if (mode && !(total > 0.0)) {
+            /* (p_n = q_n to the rounding: no residual; p_n) */
+            __syncthreads();
+            if (j == 0) {
+                smode = 0;
+            }
+            __syncthreads();
+            continue;
+        }
+        const double target = u[k] * total, excl = j ? bs[j - 1] : 0.0;
+        if (j == 0) {
+            out[0] = n;
+            out[1] = 0;
+        }
+        __syncthreads();
+        int found = -1;
+        if (bs[j] > target && excl <= target) {
+            double acc = 0.0;
+            found = i1 - 1;
+            for (int i = i0; i < i1; ++i) {
+                const double p = (double)expf((spec_cap(pr[i], cap) - pm) * it) / ps;
+                acc += mode ? fmax(0.0, p - (double)expf((spec_cap(qr[i], cap) - qm) * it) / qs) : p;
+                if (excl + acc > target) {
+                    found = i;
+                    break;
+                }
+            }
+        }
+        if (found < 0 && j == T - 1 && !(bs[j] > target)) {
+            /* (u times the total rounded up to it: the last token with weight) */
+            for (int i = V - 1; i >= 0; --i) {
+                const double p = (double)expf((spec_cap(pr[i], cap) - pm) * it) / ps;
+                const double w = mode ? p - (double)expf((spec_cap(qr[i], cap) - qm) * it) / qs : p;
+                if (w > 0.0) {
+                    found = i;
+                    break;
+                }
+            }
+        }
+        if (found >= 0) {
+            out[1] = found;
+        }
+        return;
+    }
+}
+
 /* The best token of each row of x (rows of vocab values), as k_argmax: at an
  * equal value the lower index wins, as np.argmax. A block for each row. The
  * greedy pick of a step reads these, not the logits. */

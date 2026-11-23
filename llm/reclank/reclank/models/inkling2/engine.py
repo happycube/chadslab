@@ -15,7 +15,10 @@ import time
 import numpy as np
 
 from reclank.models.inkling2.chat import InklingTok, effort_of, inkling_parse_output
+from reclank.core.speculative import DeviceOp
 from reclank.models.qwen.engine import QwenEngine, _device_up, newline_test
+
+GPU_SAMPLE = os.environ.get("RECLANK_INK_GPU_SAMPLE", "1") != "0"
 
 FAMILY = "inkling2"
 
@@ -31,6 +34,22 @@ class InklingEngine(QwenEngine):
 
     def think_level(self, req, default):
         return effort_of(req, default)
+
+    def _step(self, token, pos):
+        """A decode step: its logits stay on the GPU (DevLogits; the sampler of the temperature alone or
+        greedy takes its token there). RECLANK_INK_GPU_SAMPLE=0: the row on the host as before."""
+        self.dev.step(token, pos)
+        if GPU_SAMPLE:
+            return self.dev.logits_dev()
+        return np.asarray(self.dev.logits()).reshape(-1)
+
+    def _step_co(self, token, pos):
+        if not (self.coop and self.dev is not None):
+            return self._step(token, pos)
+        yield DeviceOp("run", [token], pos)
+        if GPU_SAMPLE:
+            return self.dev.logits_dev()
+        return np.asarray(self.dev.logits()).reshape(-1)
 
     def prompt_ids(self, messages, level, tools=None, preserve=None, source=None):
         """The template's prompt: the arguments of the tool calls as dicts (_message), the special tokens in
@@ -133,17 +152,24 @@ def load(opts, meta, worker=None):
     if opts.backend == "cpu":
         raise SystemExit("Inkling 2 Mini: the GPU only (models/inkling2/model.py is the CPU reference)")
     if opts.mmproj:
-        raise SystemExit("--mmproj: Inkling's vision tower is not done")
+        raise SystemExit("--mmproj: Inkling's vision tower is in its checkpoint; images need no --mmproj")
     path = os.path.abspath(os.path.expanduser(opts.model))
     tok = InklingTok(path)
     ctx = opts.ctx or 32768
     print("loading %s ..." % path, flush=True)
     t0 = time.time()
     # --mtp N (N > 0): the drafter (mtp.safetensors: DSpark with its Markov head, models/inkling2/dspark.py) drafts
-    # N tokens a round. Off by default: the verify group's experts are mostly distinct (8 tokens of 8 of 128), so a
-    # verify of 2 drafts took 27 ms against a step's 14: 61.6 tok/s against plain 70.6 (the same tokens).
+    # up to N tokens a round. Off by default: the verify group's experts are mostly distinct (8 tokens of 8 of 128),
+    # so a verify of 3 tokens costs ~1.7 steps; through the server at T = 1.0 with thinking, code +0-15%, prose -4%
+    # (docs/INKLING2.md), and the longest context with every expert 131072 -> 114688.
     mtp = max(0, opts.mtp or 0)
-    model = Inkling2Prog(path, drafter=mtp > 0)
+    # --loops N: the passes of the loop's layers 6-17 (the checkpoint's 3: 48 visits; 6: 84, the decode and the
+    # prompts ~1.7x the time, a larger cache a token: 56 KB against 32)
+    loops = getattr(opts, "loops", None)
+    try:
+        model = Inkling2Prog(path, drafter=mtp > 0, passes=loops)
+    except ValueError as e:
+        raise SystemExit(str(e) + (" (--mtp off)" if mtp else ""))
     dev = Inkling2GPU(model, ctx=ctx)
     if not dev.resident:
         raise SystemExit("Inkling 2 Mini: %d of %d experts a layer fit on the GPU with a context of %d (resident "
@@ -159,8 +185,13 @@ def load(opts, meta, worker=None):
         from reclank.models.inkling2.gpu import InklingDraftGPU
         eng.dflash = InklingDraftGPU(dev)
     eng.mtp = min(mtp, model.cfg.dspark.block - 1) if mtp else 0
-    from reclank.core.speculative import mtp_stop
+    from reclank.core.speculative import AdaptiveDrafts, mtp_stop
     eng.mtp_stop = mtp_stop(0.0)
+    if eng.mtp and os.environ.get("RECLANK_MTP_ADAPT", "1") != "0":
+        # each round 0 .. --mtp drafts, the count with the most tokens a second (AdaptiveDrafts: the acceptance of
+        # the recent rounds, the measured time of each count; 0 a plain step: a text the drafter guesses badly costs
+        # little). RECLANK_MTP_ADAPT=0: --mtp drafts every round.
+        eng.mtp_adapt = AdaptiveDrafts(range(0, eng.mtp + 1), start=eng.mtp)
     eng._load = (opts, 1, "off")
     _device_up(eng)
     thinking = opts.thinking or "high"
@@ -168,7 +199,11 @@ def load(opts, meta, worker=None):
     # generation_config.json of the model: temperature 1.0, no top-k nor top-p
     defaults = {"temperature": 1.0, "top_k": None, "top_p": 1.0, "max_tokens": 8192, "model_id": "inkling-2-mini",
                 "thinking": None if think in ("off", "none", "no_think") else think}
-    print("ready in %.0f s: context %d, every expert on the GPU; thinking %s; drafter %s" % (
-        time.time() - t0, ctx, defaults["thinking"] or "off", "%d drafts" % eng.mtp if eng.mtp else "off"),
-        flush=True)
+    cfg = model.cfg
+    print("ready in %.0f s: context %d, every expert on the GPU; %d passes of the loop (%d visits%s); thinking %s; "
+          "drafter %s" % (time.time() - t0, ctx, cfg.passes, cfg.n_visits,
+                          "" if cfg.passes == cfg.passes0 else ", the checkpoint's %d" % cfg.passes0,
+                          defaults["thinking"] or "off",
+                          ("0-%d drafts a round" if eng.mtp_adapt else "%d drafts") % eng.mtp if eng.mtp else "off"),
+          flush=True)
     return eng, defaults

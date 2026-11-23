@@ -165,6 +165,95 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
 /* the most records a kernel runs for those after it (gg_skip) */
 #define GG_SKIP_MAX 12
 
+/* The batch of k_kq_gemm_f_n from record r: r and the records after it that take kq_gemm_f's KQ_BF12 path (a large
+ * group without the tensor cores) with its tokens, each x apart from the outs before it and each out apart from
+ * every x and out before (bf12_batch's rule: one launch gives each record's values). Returns their count (0: r
+ * alone) with the batch in *bt. RECLANK_GPU_GEMMF_BATCH=0: none. */
+static int gemmf_batch(const gg_prog *g, const gp_rec *r, kf_batch *bt)
+{
+    static int on = -1, maxrows = 0;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_GEMMF_BATCH");
+        on = !(v && v[0] == '0');
+        v = getenv("RECLANK_GPU_GEMMF_BATCH_ROWS");
+        maxrows = v ? atoi(v) : 1024;
+    }
+    if (!on || g == NULL || gg_caps.tc) {
+        return 0;
+    }
+    int bad = 0;
+    /* (products of more rows than maxrows stay alone: a batch of the P6000's q, rel, sink, gate, k, v took 10.0 ms
+     * against 8.0 for their launches, those of up to 1024 rows gain) */
+    auto ok = [&](const gp_rec *q) {
+        return q->op == GP_KQ_LINEAR && !(q->flags & (GP_F_SIDE | GP_F_JOIN)) && hlit(q, 5, &bad) == KQ_BF12 &&
+               hlit(q, 8, &bad) > MT_MAX && hlit(q, 7, &bad) % 32 == 0 && hlit(q, 6, &bad) <= maxrows;
+    };
+    if (!ok(r)) {
+        return 0;
+    }
+    const int64_t t = hlit(r, 8, &bad);
+    uintptr_t xs[KF_NB], xe[KF_NB], os[KF_NB], oe[KF_NB];
+    int n = 0, nb = 0;
+    for (const gp_rec *q = r; q < g->hcode + g->n_code && n < KF_NB; ++q) {
+        if (!ok(q) || hlit(q, 8, &bad) != t) {
+            break;
+        }
+        const int64_t rows = hlit(q, 6, &bad), cols = hlit(q, 7, &bad);
+        const uintptr_t x0 = (uintptr_t)hi(q, g->henv, 3), x1 = x0 + (uintptr_t)(t * cols * 4);
+        const uintptr_t o0 = (uintptr_t)hi(q, g->henv, 9), o1 = o0 + (uintptr_t)(t * rows * 4);
+        int clash = 0;
+        for (int k = 0; k < n; ++k) {
+            clash |= (x0 < oe[k] && os[k] < x1) || (o0 < oe[k] && os[k] < o1) || (o0 < xe[k] && xs[k] < o1);
+        }
+        if (clash || bad) {
+            break;
+        }
+        xs[n] = x0, xe[n] = x1, os[n] = o0, oe[n] = o1;
+        bt->w[n] = (const uint8_t *)(intptr_t)hi(q, g->henv, 4);
+        bt->x[n] = (const float *)x0;
+        bt->o[n] = (float *)o0;
+        bt->rb[n] = (long long)kq_row_bytes(KQ_BF12, (int)cols);
+        bt->rows[n] = (int)rows;
+        bt->cols[n] = (int)cols;
+        bt->b0[n] = nb;
+        nb += (int)cdiv(rows, KF_BM);
+        ++n;
+    }
+    if (n < 2 || bad) {
+        return 0;
+    }
+    bt->b0[n] = nb;
+    bt->n = n;
+    return n;
+}
+
+/* 1 when a KQ_BF12 product of t tokens goes to the CUDA cores on a GPU with the tensor cores, as a group's
+ * (2 to 4 tokens: a verify group; 8 were slower) of a matrix of at most 4096 rows and 8192 columns: k_kq_linear_bf12_rn's
+ * batches, the weights once for the tokens and a visit's products in one launch (the tensor cores took each
+ * product alone; the 3090, Inkling's verify of 2 tokens 23.0 -> 21.2 ms, of 4 31.5 -> 30.4). Each token gets the
+ * bits of a token alone. RECLANK_GPU_BF12_GRP_CC=1 turns it on (models/inkling2/gpu.py sets it; the other
+ * families' groups keep the tensor cores, not measured with it). */
+/* RECLANK_GPU_BF12_GRP_T: the most tokens (2 .. 8). Bolt's LiLiCorr rounds (verifies of 8) with 8: 36.1-37.6 ->
+ * 36.7-38.8 ms a round on the 3090, so it keeps the tensor cores (the rule off there) */
+static int bf12_grp_tmax = 4;
+static int bf12_grp_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_BF12_GRP_CC");
+        on = v && v[0] == '1';
+        v = getenv("RECLANK_GPU_BF12_GRP_T");
+        if (v && atoi(v) >= 2 && atoi(v) <= 8) {
+            bf12_grp_tmax = atoi(v);
+        }
+    }
+    return on;
+}
+static int bf12_grp_cc(int64_t ty, int64_t t, int64_t rows, int64_t cols)
+{
+    return ty == KQ_BF12 && t >= 2 && rows <= 4096 && cols <= 8192 && bf12_grp_on() && t <= bf12_grp_tmax;
+}
+
 /* 1 when GP_KQ_LINEAR record r goes to k_kq_linear_bf12 (gg_launch_rec's choice for KQ_BF12 rows of a step or
  * a small group: not the tensor cores, not the split nor the head's kernels) */
 static int bf12_cc(const gp_rec *r)
@@ -179,13 +268,19 @@ static int bf12_cc(const gp_rec *r)
         return 0;
     }
     const int tc = bt_on() && bt_shape((int)ty, (int)rows, (int)cols) && !(t == 1 && rows <= 4096 && cols <= 4096) &&
-                   !(cols >= 4096 && rows >= 16384);
+                   !(cols >= 4096 && rows >= 16384) && !bf12_grp_cc(ty, t, rows, cols);
     return !tc;
 }
 
-/* The batch of k_kq_linear_bf12_n from record r (bf12_cc): r and the records after it of bf12_cc with its
- * tokens, each x apart from the outs before it and each out apart from every x and out before (so one
- * launch gives each record's values). Returns their count (0: r alone, k_kq_linear_bf12) and their blocks in
+/* 1 when a batch of t tokens (bf12_batch) goes to k_kq_linear_bf12_rn: a group on a GPU without the tensor cores */
+static int bf12_rn_on(int64_t t)
+{
+    return t >= 2 && (!gg_caps.tc || bf12_grp_on());
+}
+
+/* The batch of k_kq_linear_bf12_n (_rn: bf12_rn_on) from record r (bf12_cc): r and the records after it of
+ * bf12_cc with its tokens, each x apart from the outs before it and each out apart from every x and out before
+ * (so one launch gives each record's values). Returns their count (0: r alone, k_kq_linear_bf12) and their blocks in
  * *blocks. RECLANK_GPU_BF12_BATCH=0: none. */
 static int bf12_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks)
 {
@@ -216,7 +311,8 @@ static int bf12_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks)
             break;
         }
         xs[n] = x0, xe[n] = x1, os[n] = o0, oe[n] = o1;
-        nb += cdiv(hlit(q, 6, &bad), KQ_RPB);
+        const int rows = (int)hlit(q, 6, &bad), cols = (int)hlit(q, 7, &bad);
+        nb += cdiv(rows, bf12_rn_on(t) ? bf12_rn_rpb(rows, cols) : bf12_rpb(cols));
         ++n;
     }
     if (n < 2 || bad) {
@@ -224,6 +320,18 @@ static int bf12_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks)
     }
     *blocks = (unsigned)nb;
     return n;
+}
+
+/* The most rows of a small group (a verify's) that Inkling's fused records take (k_ink_resn, k_ink_mixn, k_ink_router,
+ * k_ink_chain's records apart): RECLANK_GPU_INK_RESN_T (1 .. INK_RN_MAXT; 1: steps only), default INK_RN_MAXT */
+static int ink_tmax(void)
+{
+    static int tmax = -1;
+    if (tmax < 0) {
+        const char *v = getenv("RECLANK_GPU_INK_RESN_T");
+        tmax = v && atoi(v) >= 1 && atoi(v) <= INK_RN_MAXT ? atoi(v) : INK_RN_MAXT;
+    }
+    return tmax;
 }
 
 /* 1 when record r is one row that k_ink_chain runs (its own kernel's checks); start: an Inkling record (a
@@ -274,14 +382,19 @@ static int ink_chain_ok(const gp_rec *r, int start)
 /* The chain of k_ink_chain from record r: r (an Inkling record) and the records after it of ink_chain_ok (not a
  * layer's first: a chained layer's graph ends before it). Returns their count (below 2: none). RECLANK_GPU_INK_CHAIN
  * = 0: none. */
-static int ink_chain(const gg_prog *g, const gp_rec *r)
+static int ink_chain_on(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("RECLANK_GPU_INK_CHAIN");
         on = !(v && v[0] == '0');
     }
-    if (!on || g == NULL || !ink_chain_ok(r, 1)) {
+    return on;
+}
+
+static int ink_chain(const gg_prog *g, const gp_rec *r)
+{
+    if (!ink_chain_on() || g == NULL || !ink_chain_ok(r, 1)) {
         return 0;
     }
     int n = 1;
@@ -295,10 +408,11 @@ static int ink_chain(const gg_prog *g, const gp_rec *r)
 
 /* The records of k_ink_resn from r, a step's [GP_INK_CONV] [GP_ADD] [GP_COPY].. [GP_INK_ATTN_RES [norm]..]: the conv
  * static with no norm to rows; the add of its out (its out the partial P); the copies of P; the attention
- * residual of P (one row, at most INK_AR_MAXQ queries); the norms of its queries' outputs (GP_RMS_NORM, or
- * GP_INK_RMSCAT with a message apart from them). A conv or an attention residual there; no conv nor add: P the
- * first copy's source, or the attention residual's partial. The roles in m[4] (cv, ad, nc, nn; nn -1: no
- * attention residual). Returns the count (0: none). RECLANK_GPU_INK_RESN=0: none. */
+ * residual of P (at most INK_AR_MAXQ queries); the norms of its queries' outputs (GP_RMS_NORM, or GP_INK_RMSCAT
+ * with a message apart from them). A conv or an attention residual there; no conv nor add: P the first copy's
+ * source, or the attention residual's partial. Every record of the same t rows: 1 (a step), or up to
+ * INK_RN_MAXT (a small group: a verify's; RECLANK_GPU_INK_RESN_T the most, 1: steps only). The roles in m[5]
+ * (cv, ad, nc, nn, t; nn -1: no attention residual). Returns the count (0: none). RECLANK_GPU_INK_RESN=0: none. */
 static int ink_resn(const gg_prog *g, const gp_rec *r, int *m)
 {
     static int on = -1;
@@ -306,6 +420,7 @@ static int ink_resn(const gg_prog *g, const gp_rec *r, int *m)
         const char *v = getenv("RECLANK_GPU_INK_RESN");
         on = !(v && v[0] == '0');
     }
+    const int tmax = ink_tmax();
     if (!on || g == NULL) {
         return 0;
     }
@@ -314,15 +429,18 @@ static int ink_resn(const gg_prog *g, const gp_rec *r, int *m)
     const int64_t f = GP_F_SIDE | GP_F_JOIN | GP_F_LAYER_END;
 #define RN_FL(q) (((q)->flags & f) || ((q) > r && ((q)->flags & GP_F_LAYER)))
     int cv = 0, ad = 0, nc = 0, nn = -1;
-    int64_t P = 0, H = 0;
-    if (q < end && q->op == GP_INK_CONV && !RN_FL(q) && hlit(q, 6, &bad) == 1 && hlit(q, 10, &bad) == 0 &&
-        hlit(q, 11, &bad) == 0 && hlit(q, 14, &bad) == 0 &&
+    /* t the rows (0: not yet known), H a row's channels, TH all the rows' (the add's and the copies' sizes) */
+    int64_t P = 0, H = 0, t = 0, TH = 0;
+    if (q < end && q->op == GP_INK_CONV && !RN_FL(q) && hlit(q, 6, &bad) >= 1 && hlit(q, 6, &bad) <= tmax &&
+        hlit(q, 10, &bad) == 0 && hlit(q, 11, &bad) == 0 && hlit(q, 14, &bad) == 0 &&
         (q->tag[1] == GP_T_NONE || hi(q, g->henv, 1) == 0) && hlit(q, 7, &bad) <= INK_RN_P * INK_RN_T) {
         cv = 1;
+        t = hlit(q, 6, &bad);
         H = hlit(q, 7, &bad);
+        TH = t * H;
         P = hi(q, g->henv, 4);
         ++q;
-        if (q < end && q->op == GP_ADD && !RN_FL(q) && hlit(q, 3, &bad) == H &&
+        if (q < end && q->op == GP_ADD && !RN_FL(q) && hlit(q, 3, &bad) == TH &&
             (hi(q, g->henv, 0) == P || hi(q, g->henv, 1) == P)) {
             ad = 1;
             P = hi(q, g->henv, 2);
@@ -331,17 +449,19 @@ static int ink_resn(const gg_prog *g, const gp_rec *r, int *m)
     }
     if (!cv && q < end && q->op == GP_COPY && !RN_FL(q)) {
         /* (copies first: P their source, an attention residual of P must follow) */
-        H = hlit(q, 2, &bad) / 4;
+        TH = hlit(q, 2, &bad) / 4;
         P = hi(q, g->henv, 0);
     }
-    while (q < end && q->op == GP_COPY && !RN_FL(q) && nc < 4 && (cv || nc > 0 || q == r) && H > 0 &&
-           hlit(q, 2, &bad) == H * 4 && hi(q, g->henv, 0) == P) {
+    while (q < end && q->op == GP_COPY && !RN_FL(q) && nc < 4 && (cv || nc > 0 || q == r) && TH > 0 &&
+           hlit(q, 2, &bad) == TH * 4 && hi(q, g->henv, 0) == P) {
         ++nc;
         ++q;
     }
-    if (q < end && q->op == GP_INK_ATTN_RES && !RN_FL(q) && hlit(q, 6, &bad) == 1 &&
-        hlit(q, 2, &bad) + 1 <= INK_AR_MAXS && hlit(q, 5, &bad) >= 1 && hlit(q, 5, &bad) <= INK_AR_MAXQ &&
-        hlit(q, 7, &bad) <= INK_RN_P * INK_RN_T && ((cv || nc) ? hlit(q, 7, &bad) == H && hi(q, g->henv, 3) == P : 1)) {
+    if (q < end && q->op == GP_INK_ATTN_RES && !RN_FL(q) && hlit(q, 6, &bad) >= 1 && hlit(q, 6, &bad) <= tmax &&
+        (t == 0 || hlit(q, 6, &bad) == t) && hlit(q, 2, &bad) + 1 <= INK_AR_MAXS && hlit(q, 5, &bad) >= 1 &&
+        hlit(q, 5, &bad) <= INK_AR_MAXQ && hlit(q, 7, &bad) <= INK_RN_P * INK_RN_T &&
+        ((cv || nc) ? hlit(q, 6, &bad) * hlit(q, 7, &bad) == TH && hi(q, g->henv, 3) == P : 1)) {
+        t = hlit(q, 6, &bad);
         H = hlit(q, 7, &bad);
         const int64_t nq = hlit(q, 5, &bad), ao = hi(q, g->henv, 4), os = hlit(q, 9, &bad);
         ++q;
@@ -352,10 +472,10 @@ static int ink_resn(const gg_prog *g, const gp_rec *r, int *m)
             if (qi < 0 || qi >= nq) {
                 break;
             }
-            if (q->op == GP_RMS_NORM && hlit(q, 3, &bad) == 1 && hlit(q, 4, &bad) == H) {
+            if (q->op == GP_RMS_NORM && hlit(q, 3, &bad) == t && hlit(q, 4, &bad) == H) {
                 ++nn;
                 ++q;
-            } else if (q->op == GP_INK_RMSCAT && hlit(q, 3, &bad) == 1 && hlit(q, 4, &bad) == H &&
+            } else if (q->op == GP_INK_RMSCAT && hlit(q, 3, &bad) == t && hlit(q, 4, &bad) == H &&
                        !(hi(q, g->henv, 1) >= ao && hi(q, g->henv, 1) < ao + nq * os * 4)) {
                 ++nn;
                 ++q;
@@ -368,10 +488,10 @@ static int ink_resn(const gg_prog *g, const gp_rec *r, int *m)
     }
 #undef RN_FL
     const int n = (int)(q - r);
-    if (bad || n > GG_SKIP_MAX + 1 || (n < 2 && nn < 0)) {
+    if (bad || n > GG_SKIP_MAX + 1 || (n < 2 && nn < 0) || t < 1) {
         return 0;
     }
-    m[0] = cv, m[1] = ad, m[2] = nc, m[3] = nn;
+    m[0] = cv, m[1] = ad, m[2] = nc, m[3] = nn, m[4] = (int)t;
     return n;
 }
 
@@ -431,6 +551,20 @@ static int ink_down_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks, u
     return n;
 }
 
+/* k_ink_attn_g's ranges of the keys for nkv key heads (2 .. INK_AT_NSG): the most that keep a step's blocks
+ * within 2 an SM (its launch bounds), so one wave (the P6000's 30 SMs: 7, the step 32.2 -> 31.4 ms at 1000 tokens of
+ * context, 32.9 -> 31.7 at 8000; the 3090's 82: INK_AT_NSG as before); RECLANK_GPU_INK_AT_NSG to choose */
+static int ink_at_nsg(int nkv)
+{
+    static int env = -2;
+    if (env == -2) {
+        const char *v = getenv("RECLANK_GPU_INK_AT_NSG");
+        env = v ? atoi(v) : -1;
+    }
+    int n = env > 0 ? env : (nkv > 0 && gg_caps.sm_count > 0 ? 2 * gg_caps.sm_count / nkv : INK_AT_NSG);
+    return n < 2 ? 2 : (n > INK_AT_NSG ? INK_AT_NSG : n);
+}
+
 /* RECLANK_GPU_INK_QMOE=0: Inkling's prompt rows of KQ_NVX experts on the float32 products (not k_ink_qmoe_x2) */
 static int ink_qmoe_on(void)
 {
@@ -453,8 +587,9 @@ static int ink_nvx_on(void)
     return on;
 }
 
-/* 1 when GP_KQ_LINEAR r is a step's float32 router (k_kq_linear's: at most 4 x 32 rows) and the record after it
- * the GP_ROUTER_SIG of its logits that k_router_sig takes (k_ink_router). RECLANK_GPU_INK_ROUTER=0: no. */
+/* The tokens (1, or a small group's up to ink_tmax()) when GP_KQ_LINEAR r is a step's float32 router (k_kq_linear's:
+ * at most 4 x 32 rows) and the record after it the GP_ROUTER_SIG of its logits that k_router_sig takes (k_ink_router,
+ * each token as a step's; a group's: Inkling's); else 0. RECLANK_GPU_INK_ROUTER=0: 0. */
 static int ink_router_ok(const gg_prog *g, const gp_rec *r)
 {
     static int on = -1;
@@ -468,14 +603,19 @@ static int ink_router_ok(const gg_prog *g, const gp_rec *r)
         ((r->flags | q->flags) & (GP_F_SIDE | GP_F_JOIN | GP_F_LAYER_END)) || (q->flags & GP_F_LAYER)) {
         return 0;
     }
-    const int64_t rows = hlit(r, 6, &bad);
-    return hlit(r, 5, &bad) == KQ_F32 && hlit(r, 8, &bad) == 1 && rows <= 128 && hlit(r, 7, &bad) < 8192 &&
-           hi(q, g->henv, 0) == hi(r, g->henv, 9) && hlit(q, 1, &bad) == 1 && hlit(q, 2, &bad) == rows &&
-           hlit(q, 3, &bad) <= 32 && q->tag[9] == GP_T_NONE && q->tag[10] == GP_T_NONE && !bad;
+    const int64_t rows = hlit(r, 6, &bad), t = hlit(r, 8, &bad);
+    /* (more than one token: Inkling's only, gg_moe_rot bit 16) */
+    const int ok = hlit(r, 5, &bad) == KQ_F32 && t >= 1 && (t == 1 || ((gg_moe_rot & 16) && t <= ink_tmax())) &&
+                   rows <= 128 &&
+                   hlit(r, 7, &bad) < 8192 && hi(q, g->henv, 0) == hi(r, g->henv, 9) && hlit(q, 1, &bad) == t &&
+                   hlit(q, 2, &bad) == rows && hlit(q, 3, &bad) <= 32 && q->tag[9] == GP_T_NONE &&
+                   q->tag[10] == GP_T_NONE && !bad;
+    return ok ? (int)t : 0;
 }
 
 /* The records of k_ink_mixn from r: a step's GP_INK_GATE_MIX.. (one row each; at most INK_AR_MAXQ) then
- * GP_RMS_NORM.. each of a mix's out (at most INK_AR_MAXQ). The counts in m[2]; returns their sum (0: none). */
+ * GP_RMS_NORM.. each of a mix's out (at most INK_AR_MAXQ); or a small group's (t rows, up to ink_tmax(): the norms'
+ * rows, the mixes of t of their rows). The counts and t in m[3]; returns their sum (0: none). */
 static int ink_mixn(const gg_prog *g, const gp_rec *r, int *m)
 {
     static int on = -1;
@@ -489,16 +629,21 @@ static int ink_mixn(const gg_prog *g, const gp_rec *r, int *m)
     int bad = 0;
     const gp_rec *end = g->hcode + g->n_code, *q = r;
     const int64_t f = GP_F_SIDE | GP_F_JOIN | GP_F_LAYER_END;
-    const int64_t H = hlit(r, 5, &bad);
+    const int64_t M = hlit(r, 5, &bad);
     int na = 0, nn = 0;
     int64_t outs[INK_AR_MAXQ];
     while (q < end && q->op == GP_INK_GATE_MIX && !(q->flags & f) && !(q > r && (q->flags & GP_F_LAYER)) &&
-           na < INK_AR_MAXQ && hlit(q, 5, &bad) == H) {
+           na < INK_AR_MAXQ && hlit(q, 5, &bad) == M) {
         outs[na++] = hi(q, g->henv, 4);
         ++q;
     }
+    /* (t and H: the first norm's rows and columns) */
+    const int64_t t = q < end && q->op == GP_RMS_NORM ? hlit(q, 3, &bad) : 0, H = t > 0 ? M / t : 0;
+    if (t < 1 || t > ink_tmax() || t * H != M) {
+        return 0;
+    }
     while (q < end && q->op == GP_RMS_NORM && !(q->flags & (f | GP_F_LAYER)) && nn < INK_AR_MAXQ &&
-           hlit(q, 3, &bad) == 1 && hlit(q, 4, &bad) == H) {
+           hlit(q, 3, &bad) == t && hlit(q, 4, &bad) == H) {
         int hit = 0;
         for (int a = 0; a < na; ++a) {
             hit |= hi(q, g->henv, 0) == outs[a];
@@ -512,8 +657,55 @@ static int ink_mixn(const gg_prog *g, const gp_rec *r, int *m)
     if (bad || nn == 0 || H > INK_RN_P * INK_RN_T) {
         return 0;
     }
-    m[0] = na, m[1] = nn;
+    m[0] = na, m[1] = nn, m[2] = (int)t;
     return na + nn;
+}
+
+static int ink_chain_apart(const gg_prog *g, const gp_rec *r, int n);
+
+/* 1 when record q is a GP_INK_QR or a GP_INK_CONV of t rows that k_ink_chain takes row by row: ink_chain_ok's
+ * checks of a row, a conv to the cache whose state the group's commit makes (operand 17 = 1: a verify's) */
+static int ink_chain_rows_ok(const gp_rec *q, int64_t t)
+{
+    int bad = 0, ok = 0;
+    if (q->flags & (GP_F_SIDE | GP_F_JOIN | GP_F_LAYER_END)) {
+        return 0;
+    }
+    if (q->op == GP_INK_QR) {
+        ok = hlit(q, 5, &bad) == t && hlit(q, 7, &bad) % 32 == 0 && hlit(q, 7, &bad) <= 128 && hlit(q, 8, &bad) <= 32;
+    } else if (q->op == GP_INK_CONV) {
+        const int64_t C = hlit(q, 7, &bad), heads = hlit(q, 8, &bad);
+        ok = hlit(q, 6, &bad) == t && C <= INK_CONV_MAXC && !(hlit(q, 11, &bad) != 0 && heads > 64) &&
+             !(hlit(q, 10, &bad) == 1 && q->tag[1] == GP_T_NONE) && hlit(q, 14, &bad) == 1 &&
+             q->tag[17] != GP_T_NONE && hlit(q, 17, &bad) != 0;
+    }
+    return ok && !bad;
+}
+
+/* The records of k_ink_chain from r in a small group (a verify's QR and its convs): ink_chain_rows_ok of the same t
+ * rows (2 .. ink_tmax()), apart from one another; a block a record and a row (each row the step's code). Returns
+ * their count (below 2: none), *t the rows. */
+static int ink_chain_t(const gg_prog *g, const gp_rec *r, int *t)
+{
+    if (!ink_chain_on() || g == NULL || (r->op != GP_INK_QR && r->op != GP_INK_CONV)) {
+        return 0;
+    }
+    int bad = 0;
+    const int64_t rows = r->op == GP_INK_QR ? hlit(r, 5, &bad) : hlit(r, 6, &bad);
+    if (bad || rows < 2 || rows > ink_tmax() || !ink_chain_rows_ok(r, rows)) {
+        return 0;
+    }
+    int n = 1;
+    for (const gp_rec *q = r + 1; q < g->hcode + g->n_code && n < GG_SKIP_MAX; ++q, ++n) {
+        if ((q->flags & GP_F_LAYER) || !ink_chain_rows_ok(q, rows)) {
+            break;
+        }
+    }
+    if (n < 2 || !ink_chain_apart(g, r, n)) {
+        return 0;
+    }
+    *t = (int)rows;
+    return n;
 }
 
 /* 1 when the records r .. r + n - 1 of k_ink_chain are apart (each one's arrays none of the others'): GP_INK_QR
@@ -619,10 +811,11 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
     }
     gg_skip = NULL;
     {
-        int m[4];
+        int m[5];
         if (int nr = ink_resn(g, r, m)) {
-            /* a step's conv, add, copies, attention residual and norms in one pass (k_ink_resn) */
-            k_ink_resn<<<INK_RN_P, INK_RN_T, 0, s>>>(dr, denv, m[0], m[1], m[2], m[3]);
+            /* a step's (or a small group's, a row of blocks a row) conv, add, copies, attention residual and
+             * norms in one pass (k_ink_resn) */
+            k_ink_resn<<<dim3(INK_RN_P, (unsigned)m[4]), INK_RN_T, 0, s>>>(dr, denv, m[0], m[1], m[2], m[3]);
             gg_skip = r + nr - 1;
             return 0;
         }
@@ -633,16 +826,25 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
             gg_skip = nd > 1 ? r + nd - 1 : NULL;
             return 0;
         }
-        if (r->op == GP_KQ_LINEAR && ink_router_ok(g, r)) {
-            /* a step's float32 router and its choices in one launch (k_ink_router; their kernels' bits) */
-            k_ink_router<<<(unsigned)cdiv(hlit(r, 6, &bad), KQ_RPB), 32 * KQ_RPB, 0, s>>>(dr, denv, dr + 1);
+        if (int rt = r->op == GP_KQ_LINEAR ? ink_router_ok(g, r) : 0) {
+            /* a step's float32 router and its choices in one launch (k_ink_router; their kernels' bits), or a small
+             * group's (a row of blocks a token) */
+            k_ink_router<<<dim3((unsigned)cdiv(hlit(r, 6, &bad), KQ_RPB), (unsigned)rt), 32 * KQ_RPB, 0, s>>>(dr, denv,
+                                                                                                       dr + 1);
             gg_skip = r + 1;
             return 0;
         }
         if (int nr = ink_mixn(g, r, m)) {
-            /* a step's gate mixes and their norms in one pass (k_ink_mixn) */
-            k_ink_mixn<<<INK_RN_P, INK_RN_T, 0, s>>>(dr, denv, m[0], m[1]);
+            /* a step's (or a small group's, a row of blocks a row) gate mixes and their norms in one pass (k_ink_mixn) */
+            k_ink_mixn<<<dim3(INK_RN_P, (unsigned)m[2]), INK_RN_T, 0, s>>>(dr, denv, m[0], m[1]);
             gg_skip = r + nr - 1;
+            return 0;
+        }
+        int ct = 0;
+        if (int nc = ink_chain_t(g, r, &ct)) {
+            /* a small group's QR and convs apart from one another: a block a record and a row (k_ink_chain) */
+            k_ink_chain<<<dim3((unsigned)nc, (unsigned)ct), INK_AR_T, 0, s>>>(dr, denv, nc);
+            gg_skip = r + nc - 1;
             return 0;
         }
     }
@@ -2201,6 +2403,16 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
              * Maxwell; kernels/quant/q8r_f32.cu) */
             break;
         }
+        if (hlit(r, 8, &bad) > MT_MAX && hlit(r, 5, &bad) == KQ_BF12 && !gg_caps.tc && !bad) {
+            /* the records after it of the same kind too, one launch (gemmf_batch: a visit's q, rel, sink, gate, k,
+             * v; the message gates' downs, their forgets and gains) */
+            kf_batch bt;
+            const int nb = gemmf_batch(g, r, &bt);
+            if (nb >= 2 && kq_gemm_f_batch(KQ_BF12, bt, (int)hlit(r, 8, &bad), s) == 0) {
+                gg_skip = r + nb - 1;
+                break;
+            }
+        }
         if (hlit(r, 8, &bad) > MT_MAX && (!gg_caps.dp4a || (hlit(r, 5, &bad) == KQ_BF12 && !gg_caps.tc)) &&
             !bad && kq_gemm_f_launch((int)hlit(r, 5, &bad), (const float *)(intptr_t)hi(r, g->henv, 3),
                              (const uint8_t *)(intptr_t)hi(r, g->henv, 4),
@@ -2430,6 +2642,7 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
                    /* (one token on a matrix of at most 4096 x 4096: k_kq_linear_bf12 below, Super's latent
                     * projections 18.2 -> 13.6 us, its router 11.2 -> 9.3; 4 tokens 18.6 against 25.5 here) */
                    !(hlit(r, 8, &bad) == 1 && hlit(r, 6, &bad) <= 4096 && hlit(r, 7, &bad) <= 4096) &&
+                   !bf12_grp_cc(hlit(r, 5, &bad), hlit(r, 8, &bad), hlit(r, 6, &bad), hlit(r, 7, &bad)) &&
                    !(hlit(r, 7, &bad) >= 4096 && hlit(r, 6, &bad) >= 16384 && hlit(r, 5, &bad) == KQ_BF12 &&
                      bf16_nt_on() && !(kq_split_on() && hlit(r, 7, &bad) >= 8192) && hlit(r, 7, &bad) % 32 == 0)) {
             /* (long rows, many of them, as DeepSeek V4.1's head of 129280 x 5120: the CUDA-core kernels
@@ -2444,13 +2657,28 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
             /* KQ_BF12 rows of a step or a small group (k_kq_linear_bf12); long
              * rows keep the split kernels (k_kq_linear_split, _split_bf16) */
             int64_t t = hlit(r, 8, &bad), rows = hlit(r, 6, &bad);
-            unsigned gb = (unsigned)cdiv(rows, KQ_RPB);
-            if (t >= 2 && (rows >= 16384 || (!gg_caps.tc && rows >= 1024))) {
+            const int cols = (int)hlit(r, 7, &bad);
+            unsigned gb = (unsigned)cdiv(rows, bf12_rpb(cols));
+            int nb = 0;
+            if (bf12_rn_on(t) && (nb = bf12_batch(g, r, &gb))) {
+                /* a batch of a group without the tensor cores: k_kq_linear_bf12_rn (q too, which
+                 * k_kq_linear_bf12_r took alone before the batch of the rest) */
+                if (t <= 2) {
+                    k_kq_linear_bf12_rn<2><<<gb, 32 * KQ_RPB, 0, s>>>(dr, denv, nb);
+                } else if (t <= 4) {
+                    k_kq_linear_bf12_rn<4><<<gb, 32 * KQ_RPB, 0, s>>>(dr, denv, nb);
+                } else {
+                    k_kq_linear_bf12_rn<8><<<gb, 32 * KQ_RPB, 0, s>>>(dr, denv, nb);
+                }
+                gg_skip = r + nb - 1;
+            } else if (t >= 2 && (rows >= 16384 || ((!gg_caps.tc || bf12_rn_on(t)) && rows >= 1024 &&
+                                                    bf12_lanes(cols) == 32))) {
                 /* many rows (a head): 4 rows a warp, x once for them (k_kq_linear_bf12_r; R = 2: 3.27
                  * ms for 8 tokens, 4: 2.61); without the tensor cores every matrix of a verify group (the
                  * 12B's BF12 file on the P6000: k_kq_linear_bf12<4> read x from L2 for each row, a group
                  * of 4 154 ms; this form and no split below 88 ms, a step 56.5) */
                 /* (8 rows a warp: 132 ms for the 12B's group of 4 against 88, the registers spill) */
+                /* (rows of fewer than 512 columns stay below: their lanes, bf12_lanes) */
                 unsigned gr = (unsigned)cdiv(rows, KQ_RPB * 4);
 #define BF12_R(NN) k_kq_linear_bf12_r<NN, 4><<<gr, 32 * KQ_RPB, 0, s>>>(dr, denv)
                 if (t <= 2) {
@@ -2461,7 +2689,7 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
                     BF12_R(8);
                 }
 #undef BF12_R
-            } else if (int nb = bf12_batch(g, r, &gb)) {
+            } else if (!bf12_rn_on(t) && (nb = bf12_batch(g, r, &gb))) {
                 /* the following records of this kernel too (independent: a visit's products), one launch */
                 if (t <= 1) {
                     k_kq_linear_bf12_n<1><<<gb, 32 * KQ_RPB, 0, s>>>(dr, denv, nb);
@@ -3969,6 +4197,19 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
             k_ink_attn_res_q<<<dim3((unsigned)hlit(r, 5, &bad), (unsigned)hlit(r, 6, &bad)), 256, 0, s>>>(dr, denv);
             break;
         }
+        {
+            /* a prompt's group: a warp a row (k_ink_attn_res_w; RECLANK_GPU_INK_ARW=0 or 1, by default without the
+             * tensor cores) */
+            static int arw = -1;
+            if (arw < 0) {
+                const char *v = getenv("RECLANK_GPU_INK_ARW");
+                arw = v ? v[0] != '0' : !gg_caps.tc;
+            }
+            if (arw && hlit(r, 6, &bad) >= INK_ARW_T) {
+                k_ink_attn_res_w<<<(unsigned)cdiv(hlit(r, 6, &bad), 4), 128, 0, s>>>(dr, denv);
+                break;
+            }
+        }
         k_ink_attn_res<<<(unsigned)hlit(r, 6, &bad), INK_AR_T, 0, s>>>(dr, denv);
         break;
     case GP_INK_RMSCAT:
@@ -4014,9 +4255,25 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
     case GP_INK_RNN:
         k_ink_rnn<<<1, 256, 0, s>>>(dr, denv);
         break;
-    case GP_INK_CONV_STATE:
-        k_ink_conv_state_n<<<(unsigned)cdiv(hlit(r, 2, &bad), 256), 256, 0, s>>>(dr, denv);
+    case GP_INK_CONV_STATE: {
+        /* the GP_INK_CONV_STATE records after it too (a commit program's: each its own conv's state and x, apart
+         * from the others'), a row of blocks a record (RECLANK_GPU_INK_CSB=0: one a launch) */
+        static int csb = -1;
+        if (csb < 0) {
+            const char *v = getenv("RECLANK_GPU_INK_CSB");
+            csb = !(v && v[0] == '0');
+        }
+        int64_t cmax = hlit(r, 2, &bad);
+        int n = 1;
+        for (const gp_rec *q = r + 1; csb && g != NULL && q < g->hcode + g->n_code && n <= GG_SKIP_MAX &&
+                                      q->op == GP_INK_CONV_STATE && !(q->flags & (GP_F_SIDE | GP_F_JOIN | GP_F_LAYER));
+             ++q, ++n) {
+            cmax = hlit(q, 2, &bad) > cmax ? hlit(q, 2, &bad) : cmax;
+        }
+        k_ink_conv_state_n<<<dim3((unsigned)cdiv(cmax, 256), (unsigned)n), 256, 0, s>>>(dr, denv);
+        gg_skip = n > 1 ? r + n - 1 : NULL;
         break;
+    }
     case GP_INK_ATTN:
         /* q, rs, K, V, proj, sink, pos, out, t, nh, nkv, hd, dr, ext, win, scale */
         bad |= hlit(r, 11, &bad) != 128 || hlit(r, 12, &bad) > 32 || hlit(r, 13, &bad) > INK_AT_EXT ||
@@ -4046,6 +4303,18 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
             const char *v = getenv("RECLANK_GPU_INK_ATTN_TC");
             atc = !(v && v[0] == '0') && gg_caps.tc;
         }
+        static int aff = -1;
+        if (aff < 0) {
+            const char *v = getenv("RECLANK_GPU_INK_ATTN_F");
+            aff = v ? v[0] != '0' : !gg_caps.tc;
+        }
+        if (aff && !atc && t > INK_AT_TMAX && hlit(r, 11, &bad) == 128 && hlit(r, 12, &bad) == 16 && nh == 3 * nkv &&
+            !(r->tag[17] != GP_T_NONE && hlit(r, 17, &bad) != 0) && !(r->tag[18] != GP_T_NONE && hlit(r, 18, &bad) != 0)) {
+            /* a prompt's group without the tensor cores: FlashAttention on the CUDA cores (k_ink_attn_f;
+             * RECLANK_GPU_INK_ATTN_F=0: k_ink_attn) */
+            k_ink_attn_f<3><<<dim3((unsigned)nkv, (unsigned)cdiv(t, INK_AF_Q)), 128, 0, s>>>(dr, denv);
+            break;
+        }
         if (atc && t > INK_AT_TMAX && hlit(r, 11, &bad) == 128 && hlit(r, 12, &bad) == 16 &&
             !(r->tag[17] != GP_T_NONE && hlit(r, 17, &bad) != 0) && !(r->tag[18] != GP_T_NONE && hlit(r, 18, &bad) != 0)) {
             /* a prompt's group on the tensor cores (k_ink_attn_tc) */
@@ -4054,7 +4323,7 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
         }
         if (ag && t <= INK_AT_TMAX && nh == 3 * nkv && nkv <= 64) {
             /* (the 3 query heads of a key head in a block, its last range the join: k_ink_attn_g) */
-            k_ink_attn_g<3><<<dim3((unsigned)nkv, (unsigned)t, (unsigned)(ns > 1 ? INK_AT_NSG : 1)), 32 * INK_AT_W, 0,
+            k_ink_attn_g<3><<<dim3((unsigned)nkv, (unsigned)t, (unsigned)(ns > 1 ? ink_at_nsg((int)nkv) : 1)), 32 * INK_AT_W, 0,
                               s>>>(dr, denv, sg ? dr + 1 : NULL);
             if (sg) {
                 gg_skip = nx;
@@ -4453,7 +4722,11 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
         k_ds_gather<<<1, 256, 0, s>>>(dr, denv);
         break;
     case GP_DS_MARKOV:
-        k_ds_markov<<<1, 1024, 0, s>>>(dr, denv);
+        if (r->tag[5] != GP_T_NONE) {
+            k_ds_markov_mb<<<DS_MK_NB, 256, 0, s>>>(dr, denv);
+        } else {
+            k_ds_markov<<<1, 1024, 0, s>>>(dr, denv);
+        }
         break;
     case GP_DS_CONF:
         k_ds_conf<<<(unsigned)hlit(r, 4, &bad), 256, 0, s>>>(dr, denv);

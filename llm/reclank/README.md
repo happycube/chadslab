@@ -17,6 +17,8 @@ The main things about it:
 - Can use two GPUs in one process: a second card holds more experts.
 - Speculative decoding: MTP drafters, DSpark for DeepSeek, LiLiCorr for
   Nemotron.
+- Inkling 2 Mini runs with every expert on one 24 GB card, at 76 tok/s on
+  a 3090, with images.  `docs/INKLING2.md` tells how to run it.
 
 What it doesn't have yet:
 
@@ -32,8 +34,11 @@ Maybe I'll deslop it enough to be useful to other people.  Maybe ;)
 
 reclank runs large language models on a CPU, on a GPU, or on both. The
 runtime uses NumPy, C, and CUDA. It does not use PyTorch. It does not use
-transformers. NumPy is the only outside dependency of the runtime. The
-check scripts and the bench scripts use torch and transformers only to
+transformers. NumPy is the only outside dependency of the core. The chat
+templates use Jinja2, the Qwen, DeepSeek, and Inkling tokenizers use regex,
+and images use Pillow.
+
+The check scripts and the bench scripts use torch and transformers only to
 build a reference.
 
 Parts of the code come from other open-source projects. `THIRD_PARTY_NOTICES.md` gives their notices.
@@ -53,7 +58,6 @@ to add technical terms for a subject area. It does not check the full standard.
 
 Run it on this file with `python3 scripts/check_ste100.py README.md --ing-nouns scripts/ste100_ing_nouns.txt`.
 
-The long benchmark log that followed the old marker is in the git history.
 The files in `docs/` hold the measured detail.
 
 ## Quick start
@@ -61,15 +65,15 @@ The files in `docs/` hold the measured detail.
 These steps start a server with a small model, then send it one request.
 "Start here" and "The server" below give the details.
 
-1. Get the code and NumPy. You need Python 3.10 or newer and a C
-   compiler.
+1. Get the code and the Python packages. You need Python 3.10 or newer
+   and a C compiler.
 
 ```sh
 git clone https://github.com/happycube/chadslab.git
 cd chadslab/llm/reclank
 python3 -m venv .venv
 . .venv/bin/activate
-pip install numpy
+pip install numpy jinja2 regex pillow
 export PYTHONPATH=.
 ```
 
@@ -122,7 +126,8 @@ python -m reclank.setup --model gemma4-26b --download
    `~/.config/reclank/env`, which it reads first.
 
    The first start builds the kernels. The C build takes about a minute.
-   The CUDA build takes some minutes.
+   The CUDA build takes about 1.5 minutes on 48 cores, and longer on fewer.
+   After a change to one kernel file, only that file builds again.
 
    `python -m server --model FILE` is the server itself. Gemma runs on
    the CPU by default there. Add `--backend cuda` to use an NVIDIA GPU.
@@ -167,15 +172,35 @@ server" and "Weightkeeper".
 | Gemma 4 E4B and E2B | Small dense models with Per-Layer Embeddings (also Nemotron 3.5 Bolt E4B, its bf16 folder) | `reclank/models/gemma4/e4b.py` |
 | Qwen3.6-35B-A3B | MoE, 256 experts, DeltaNet plus full attention (GGUF, or NVIDIA's NVFP4 from the weightkeeper) | `reclank/models/qwen/` |
 | Qwen3.8-Flash-Next | MoE, 125B, 512 experts, NVFP4, MTP drafter | `reclank/models/qwen/` |
+| Qwen3.8-27B | Dense, byteshape's IQ4_XS GGUF, DFlash 2 drafter (`scripts/serve_qwen27.sh`) | `reclank/models/qwen/` |
 | DeepSeek V4.1 Flash | MoE, 510 GB checkpoint, MXFP4 experts, engram tables, DSpark drafter | `reclank/models/deepseek41/` |
 | LFM2.5-24B-A2B | MoE, 64 experts, short convolutions plus attention | `reclank/models/qwen/` |
 | Nemotron 3.5 Bolt | MoE, Mamba plus attention, LiLiCorr drafter | `reclank/models/nemotron/` |
 | GLM-5.3-Flash | MoE, EXL3 experts, DSpark drafter (check scripts, no server yet) | `reclank/models/glm53/` |
 | Nemotron-Labs-Sigma-8B | Dense 8B, continuous diffusion: blocks of 32 tokens denoised in a 16-value latent (base and instruct; GPU or CPU) | `reclank/models/sigma/` |
 | Hy4-flash | MoE, 512 experts on a latent, MLA with an indexer, 4 hyper-connection streams, Engram (Q4_K_M GGUF; GPU) | `reclank/models/hy4/` |
+| DiffusionGemma 26B-A4B | Gemma 4 26B-A4B's MoE as a block-diffusion text model (BF12 GGUF; GPU or CPU; images) | `reclank/models/dgemma/` |
+| Inkling 2 Mini | Looped MoE: 24 layers, 48 visits, NVFP4 and MXFP8 experts, images, DSpark drafter (its checkpoint; GPU). See `docs/INKLING2.md` | `reclank/models/inkling2/` |
 
 The encoders in `reclank/encoders/` add images, audio, and video clips to
-these models. The server takes an encoder file with `--mmproj`.
+these models. The server takes an encoder file with `--mmproj`. Inkling 2
+Mini needs none: it reads its vision tower from its checkpoint.
+
+The Gemma 4 12B also runs on the GPU at full precision from a BF12 file
+of its unquantized QAT checkpoint (`scripts/convert_gemma4_bf12.py
+CHECKPOINT --template A_GGUF_OF_IT OUT.gguf`: 18.3 GB, the bfloat16
+values as stored, none zeroed). Its matrices stay BF12 on the card
+(the GPU programs' BF12 products), and so do the head and the token rows
+(`rc_gpu_bf12_head`, `rc_gpu_embed_bf12_rows`, which the MTP drafter's
+chain reads too). On the Quadro P6000 it decodes 16.5 tok/s, 24-33 with
+the drafter, and reads prompts at about 170 tok/s. unsloth's Q4_0 file
+decodes 26.5 and 41-54 with the drafter. For 4 bits, use the unsloth file,
+not the q4_0 GGUF from Google: that file rounds 43% of the trained 4-bit
+blocks again (`docs/GEMMA4_12B_QUANTS.md`).
+
+The 262144-token context fits beside the 12B on a 24 GB card: the global
+layers keep keys only, about 8.5 KB a token. `scripts/serve_gemma12b.sh`
+starts it.
 
 ## Weight formats
 
@@ -196,10 +221,10 @@ The runtime also gives its own types inside a GGUF file:
 
 Other weight files work too: compressed-tensors SafeTensors (the E4B
 mobile checkpoint), NVFP4 ModelOpt checkpoints, EXL3 trellis files, and
-the Unsloth UD-Q4_K_XL GGUF files. The runtime also reads the original
-Qwen3.8 bf16 checkpoint and the DeepSeek V4.1 safetensors shards in
-place. `scripts/convert_nvfp4_gguf.py` and
-`scripts/convert_q8_gguf.py` make reclank forms from a checkpoint.
+the Unsloth UD-Q4_K_XL GGUF files. The runtime also reads these in place:
+the original Qwen3.8 bf16 checkpoint, the DeepSeek V4.1 safetensors
+shards, and the Inkling 2 Mini checkpoint. `scripts/convert_nvfp4_gguf.py`
+and `scripts/convert_q8_gguf.py` make reclank forms from a checkpoint.
 
 ## Files
 
@@ -214,14 +239,15 @@ place. `scripts/convert_nvfp4_gguf.py` and
     │   ├── ir/            opcodes.py: the operation codes. program.py: the records, the compiler.
     │   ├── core/          ops.py, sampling.py, speculative.py (MTP), think_guard.py, session.py.
     │   ├── encoders/      runtime.py and media.py: the media encoders.
-    │   ├── models/        gemma4/, qwen/, deepseek41/: one package per family.
-    │   └── backends/      cpu/: the C kernels through ctypes. cuda/: gpu.cu, the GPU memory.
+    │   ├── models/        One package per family: gemma4/, qwen/, deepseek41/, inkling2/, and more.
+    │   ├── setup/         python -m reclank.setup: the model catalog, the machine, start.sh's plans.
+    │   └── backends/      cpu/: the C kernels through ctypes. cuda/: csrc/ (the CUDA units), the GPU memory.
     ├── server/            The OpenAI compatible HTTP server. Run it with python -m server.
     ├── np_gemma/          The old name of the package. It gives the modules of reclank.
     ├── tests/             unit/ (pytest), golden/ (bit-exact dumps), quality/ (the suite).
     ├── sexp/              Readable listings of the compiled programs. See sexp/README.md.
-    └── scripts/           serve.py, session.py, chat.py, generate.py, and about 180
-                           check, bench, profile, and convert scripts.
+    └── scripts/           serve_*.sh start scripts, session.py, chat.py, generate.py, and
+                           about 300 check, bench, profile, and convert scripts.
 
 Model weights never live in this repository. The `.gitignore` file keeps
 `models/`, `models2/`, and `*.gguf` out of it.
@@ -302,8 +328,11 @@ use them. A stream uses the server-sent-event format and ends with the
 `data: [DONE]` line. Set `stream_options.include_usage` to get the token
 counts in the last event.
 
-The model shares one key and value cache. The server answers one request
-at a time. The other requests wait.
+The server answers one request at a time. The other requests wait. It
+keeps up to `--contexts` conversations (default 4): the one in use on the
+device, the others in host memory. A request that continues one of them
+reads only its new tokens. Qwen3.8-Flash-Next and DeepSeek V4.1 can serve
+two requests at once with `--lanes 2`.
 
 The server splits the thought channel. It puts the thought in
 `reasoning_content` and the answer in `content`. Open the channel with
@@ -335,13 +364,15 @@ Key options of `python -m server`:
 | Option | Default | What it does |
 |---|---|---|
 | `--model`, `-m` | required | A GGUF file or a checkpoint folder. |
-| `--family` | auto | One of gemma4, qwen, deepseek41, nemotron. |
-| `--backend` | auto | cpu or cuda. Auto picks CPU for Gemma, GPU for Qwen. |
+| `--family` | auto | One of gemma4, qwen, deepseek41, nemotron, dgemma, sigma, hy4, inkling2. |
+| `--backend` | auto | cpu or cuda. Auto picks CPU for Gemma, GPU for Qwen. Hy4 and Inkling run on the GPU only. |
 | `--gpu-dense` | off | Put the dense weights and the head on the GPU, the experts on the CPU. |
 | `--hot-gb` | model default | Put the most used experts on the GPU, up to this size. |
 | `--resident` | off | Put all the weights on the GPU. |
 | `--experts FILE` | off | Read the routed experts from a second file in another form. |
 | `--ctx` | model default | The size of the key and value cache in tokens. |
+| `--contexts` | 4 | The conversations the server keeps, one on the device and the others in host memory. |
+| `--loops N` | 3 | Inkling 2 Mini: the passes of its looped layers. See `docs/INKLING2.md`. |
 | `--kv-attn` | int16 | Gemma: cache read form. One of int16, int8, k16v8, rq8, k16vr8, float. |
 | `--drafter DIR`, `--mtp N` | off | Multi-token prediction with a drafter, N drafts a step. |
 | `--thinking` | off | auto, on, off, or an effort level. |
@@ -350,6 +381,19 @@ Key options of `python -m server`:
 | `--debug DIR` | off | Write one record per turn into DIR. |
 
 Use `python -m server --help` for the full list.
+
+The `scripts/serve_*.sh` scripts start one model with its settings. Each
+one stops a reclank server on its port first. `-d` runs it in the
+background. The head of each script lists its settings:
+
+| Script | Model |
+|---|---|
+| `serve_inkling2.sh` | Inkling 2 Mini, every expert on the GPU, images. |
+| `serve_bolt.sh` | Nemotron 3.5 Bolt and its drafter. `CTX=fit` keeps every expert on the card. |
+| `serve_gemma26b.sh` | Gemma 4 26B q4_0, its drafter, and images. |
+| `serve_gemma12b.sh` | Gemma 4 12B in BF12, its drafter, and images. |
+| `serve_qwen27.sh` | Qwen3.8-27B and its DFlash 2 drafter. |
+| `serve_embedgemma.sh` | EmbeddingGemma 2 on the CPU, port 8082. |
 
 `scripts/serve_forever.sh` starts a server again after an error exit:
 
@@ -428,8 +472,9 @@ lists them. The important ones:
 ## Hardware
 
 The GPU path needs NVIDIA. It has no AMD or Intel support. Ampere and
-newer get the most testing. Pascal (a GTX 1070 or a P102) runs too, and
-Maxwell runs in a mode with no dp4a (`docs/MAXWELL_PLAN.md`).
+newer get the most testing. Pascal (a GTX 1070, a P102, or a Quadro
+P6000) runs too, and Maxwell runs in a mode with no dp4a
+(`docs/MAXWELL_PLAN.md`).
 
 The build picks the CUDA toolkit that can build the arch of the card.
 CUDA 13 stops at sm_75, and Pascal (sm_61) needs CUDA 12.
@@ -464,26 +509,9 @@ one built by hand. Two more ways:
   python3-numpy python3-jinja2 python3-pil python3-regex`). A prebuilt
   library is taken while the C and CUDA sources of the copy are the ones
   it was built from. After an edit of a kernel the copy builds again,
-  and that needs the compilers (CUDA 12.8, g++-14, gcc). Its start
-  scripts: `scripts/serve_bolt.sh`
-  (Nemotron 3.5 Bolt and its drafter; `CTX=fit` keeps every expert on
-  the card), `scripts/serve_gemma26b.sh` (Gemma 4 26B q4_0, its drafter
-  and images), `scripts/serve_gemma12b.sh` (Gemma 4 12B in BF12, below,
-  its drafter and images) and `scripts/serve_embedgemma.sh`
-  (EmbeddingGemma 2 on the CPU, port 8082); `-d` runs one in the
-  background, and each script's head lists its settings.
-
-The Gemma 4 12B also runs on the GPU at full precision from a BF12 file
-of its unquantized QAT checkpoint (`scripts/convert_gemma4_bf12.py
-CHECKPOINT --template A_GGUF_OF_IT OUT.gguf`: 18.3 GB, the bfloat16
-values as stored, none zeroed). Its matrices stay BF12 on the card
-(the GPU programs' BF12 products), and so do the head and the token rows
-(`rc_gpu_bf12_head`, `rc_gpu_embed_bf12_rows`, which the MTP drafter's
-chain reads too). On the Quadro P6000 it decodes 16.5 tok/s, 24-33 with
-the drafter, and reads prompts at about 170 tok/s. unsloth's Q4_0 file
-decodes 26.5 and 41-54 with the drafter. The 262144-token context fits
-beside it on a 24 GB card: the global layers keep keys only, about
-8.5 KB a token.
+  and that needs the compilers (CUDA 12.8, g++-14, gcc). The copy
+  starts its models with the `scripts/serve_*.sh` scripts ("The
+  server").
 
 Two GPUs can run one model in one process. The first card holds the dense
 weights, the cache, and the hot experts. The second card holds more
@@ -555,29 +583,33 @@ themselves when the GPU holds more than 1000 MiB.
 with `python tests/golden/golden.py compare OUT_BEFORE OUT_AFTER`.
 
 `tests/quality/` holds the answer-quality suite. The `scripts/` folder
-holds about 90 `check_*.py` scripts that compare one part against a
-reference, and about 30 `bench_*.py` scripts.
+holds about 150 `check_*.py` scripts that compare one part against a
+reference, and about 35 `bench_*.py` scripts.
 
 ## Documentation
 
 | File | Subject |
 |---|---|
 | `docs/LEARNING.md` | A guided walk of the dense 12B path. |
+| `docs/GEMMA4_12B_QUANTS.md` | Gemma 4 12B in 4 bits: use the unsloth Q4_0. The q4_0 GGUF from Google is not on the QAT grid. |
 | `docs/PROGRAMS.md` | The program and opcode system. |
 | `docs/GPU_NOTES.md` | How the GPU path became fast, in gain order. |
 | `docs/PROGRAM_MEMORY.md` | Keeping the programs' GPU memory small: measured, and how (Super on 12 GB). |
-| `docs/HANDOFF_QWEN38.md` | The state of the Qwen3.8-Flash-Next work. |
 | `docs/DEEPSEEK_V41_PLAN.md` | DeepSeek V4.1 Flash from its 510 GB checkpoint. |
-| `docs/DEEPSEEK_V4_PLAN.md` | DeepSeek V4 Flash Vision, the next step. |
+| `docs/DEEPSEEK_V4_PLAN.md` | A plan for DeepSeek V4 Flash Vision (not built). |
 | `docs/LFM25_24B_PLAN.md` | LFM2.5-24B-A2B, from its BF12 and Q4_0 GGUF files. |
 | `docs/NEMOTRON_BOLT_PLAN.md`, `docs/NEMOTRON_LESSONS.md` | Nemotron 3.5 Bolt, and what that port taught. |
 | `docs/GLM53_PLAN.md` | GLM-5.3-Flash in EXL3, with its DSpark drafter. |
 | `docs/SIGMA_PLAN.md` | Nemotron-Labs-Sigma-8B, a continuous diffusion model. |
 | `docs/HY4_PLAN.md` | Hy4-flash from AngelSlim's Q4_K_M GGUF. |
+| `docs/INKLING2.md`, `docs/INKLING2_PLAN.md` | Inkling 2 Mini: how to run it, and the port with its measurements. |
+| `docs/DIFFUSIONGEMMA_PLAN.md` | DiffusionGemma 26B-A4B, a block-diffusion model. |
+| `docs/QWEN27_P6000.md` | Qwen3.8-27B on a Quadro P6000. |
 | `docs/TWO_GPU.md` | Two GPUs in one process: the expert device. |
 | `docs/MAXWELL_PLAN.md` | The Maxwell mode. |
 | `docs/MINICPM_V47_PLAN.md` | A plan for MiniCPM-V 4.7 35B-A3B. |
-| `docs/QWEN38_PLAN.md`, `docs/QWEN_PLAN.md`, `docs/QWEN_DENSE_QUANT.md` | The Qwen plans. |
+| `docs/QWEN38_PLAN.md`, `docs/QWEN_PLAN.md`, `docs/QWEN_DENSE_QUANT.md` | The Qwen plans. QWEN38_PLAN.md has the state of Qwen3.8-Flash-Next. |
+| `docs/LANES_PLAN.md` | Two requests at once (`--lanes 2`). |
 | `docs/RQ6_MIX_PLAN.md`, `docs/RQ8_EXPERTS_PLAN.md` | Rotated expert forms on the GPU. |
 | `docs/INT4_Q8_PLAN.md` | int4 weights with int8 activations. |
 | `docs/EXL3_PLAN.md` | The ExLlamaV3 trellis format. |
@@ -601,12 +633,12 @@ files. `python scripts/export_sexp.py --out sexp` makes them again.
 
 ## Limits
 
-* The server answers one request at a time. The model shares one key and
-  value cache.
+* The server answers one request at a time, except with `--lanes 2`. It
+  keeps other conversations in host memory.
 * The runtime has no AMD or Intel GPU support. Pascal and Maxwell get
   less testing than NVIDIA Ampere and newer.
-* The C path needs a C compiler. Without one, the model falls back to the
-  Numba path or the NumPy path.
+* The C path needs a C compiler or a prebuilt library. Without one, the
+  model falls back to the Numba path or the NumPy path.
 * The key and value cache uses buffers of a fixed size. A sliding layer
   keeps one window.
 * The int8 mode quantizes each row with one scale. A smaller group gives

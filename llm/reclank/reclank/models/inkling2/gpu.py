@@ -18,7 +18,8 @@ import os
 
 import numpy as np
 
-from reclank.backends.cuda.runtime import lib
+from reclank.backends.cuda.gpumm import Buffer, pinned
+from reclank.backends.cuda.runtime import _check, lib
 from reclank.ir import alloc
 from reclank.models.inkling2.program import Inkling2Cache, compile_inkling2_step
 from reclank.models.qwen.gpu35 import QwenGPU
@@ -155,15 +156,23 @@ class Inkling2GPU(Qwen4GPU):
                 cp.emit(P.INK_CONV_STATE, x, cp.slot(state), C, n)
             cp.keep += [x for x, _s, _c in prog.commits]
             cp = cp.finish()
-            g = GPUProgram(cp, graph=False, mirror=self.g.mirror)
+            g = GPUProgram(cp, graph=os.environ.get("RECLANK_INK_COMMIT_GRAPH", "1") != "0", mirror=self.g.mirror)
             e = prog.commit_prog = (cp, g)
         return e
 
     def commit(self, n):
         prog, pos = self._pending[0], self._pending[1]
         cp, g = self._commit_prog(prog)
-        kw = self._params(pos, 1, n)
-        g.bind(kw, self.cache_dev)
+        # (the states' device buffers as the last bind found them: then only nreal changes; a bind took 0.35 ms of
+        # a round, the GPU idle)
+        dev = self.cache_dev
+        key = (id(self.cache),) + tuple(dev.device(a) for a in self.cache.conv.values())
+        s = cp.by_name.get("nreal")
+        if getattr(g, "bound_key", None) == key and s is not None and "pos" not in cp.by_name:
+            g.env[s.index] = int(n)
+        else:
+            g.bind(self._params(pos, 1, n), dev)
+            g.bound_key = key
         g.run()
         self.cache.n = pos + n
         self._pending = None
@@ -233,25 +242,121 @@ class Inkling2GPU(Qwen4GPU):
 
     def logits(self, rows=1):
         """The logits of the last rows (the softcap of Inkling)."""
+        self._head_runs = getattr(self, "_head_runs", 0) + 1
         out = QwenGPU.logits(self, rows)
         cap = self.cfg.logit_cap
         return np.tanh(out / cap) * cap
 
+    def spec_accept(self, q, drafts, t, u):
+        """Rejection sampling of a verify group of len(drafts) + 1 rows against the drafter's rows q (device
+        address, [k, V] before the softcap: InklingDraftGPU.qrows) at the temperature t, the uniforms u (k + 1):
+        (the drafts kept, the token after them). rc_gpu_spec_accept on the GPU: 8 bytes to the host."""
+        k = len(drafts)
+        rows = k + 1
+        hp, hg = self._kq_head(rows)
+        assert 1 <= rows <= self.rows
+        step = self.cfg.hidden_size * 4
+        _check(lib().rc_gpu_d2d(hg.mirror.buffer_of(hp.names["x"]).ptr, self.last - (rows - 1) * step, rows * step))
+        hg.run()
+        self._head_runs = getattr(self, "_head_runs", 0) + 1
+        if getattr(self, "_spec", None) is None:
+            self._spec = (Buffer(128, "program"), pinned((128,), np.uint8), Buffer(512, "program"),
+                          Buffer(8, "program"), pinned((2,), np.int32))
+        inb, inh, stb, outb, outh = self._spec
+        inh[:] = 0
+        inh[:32].view(np.int32)[:k] = drafts
+        inh[32:32 + 72].view(np.float64)[:k + 1] = u
+        _check(lib().rc_gpu_h2d(inb.ptr, inh.ctypes.data, 128))
+        out = hp.names["out"]
+        _check(lib().rc_gpu_spec_accept(hg.mirror.buffer_of(out).ptr, q, k, out.shape[-1], self.cfg.logit_cap,
+                                        float(t), inb.ptr, stb.ptr, outb.ptr))
+        _check(lib().rc_gpu_d2h(outh.ctypes.data, outb.ptr, 8))
+        return int(outh[0]), int(outh[1])
+
+    def logits_dev(self):
+        """The logits of the last row left on the GPU (DevLogits): a step's sampler takes its token there (4
+        bytes to the host, not the 0.8 MB row and its softcap on the host); np.asarray of it gives logits()."""
+        assert not self._q6k_head()
+        hp, hg = self._kq_head(1)
+        _check(lib().rc_gpu_d2d(hg.mirror.buffer_of(hp.names["x"]).ptr, self.last, self.cfg.hidden_size * 4))
+        hg.run()
+        self._head_runs = getattr(self, "_head_runs", 0) + 1
+        return DevLogits(self, hp, hg)
+
+
+class DevLogits:
+    """The logits of a step's row on the GPU (Inkling2GPU.logits_dev), before the softcap. sample_dev(t, u):
+    the token of the sampler at the temperature t alone from its uniform u (rc_gpu_sample_row: the softcap and
+    rng.choice's inverse CDF on the GPU; t <= 0 the best, as np.argmax of the capped row); np.asarray: the row
+    on the host with the softcap, as logits(). Good until the head runs again (a later step's logits)."""
+
+    def __init__(self, dev, hp, hg):
+        self.dev, self.hp, self.hg = dev, hp, hg
+        self.run = dev._head_runs
+        self._host = None
+
+    def _live(self):
+        if self.dev._head_runs != self.run:
+            raise RuntimeError("DevLogits: the head ran again; these logits are gone")
+
+    def sample_dev(self, t, u):
+        self._live()
+        d = self.dev
+        if getattr(d, "_sample_buf", None) is None:
+            d._sample_buf = Buffer(4, "program")
+            d._sample_host = pinned((1,), np.int32)
+        out = self.hp.names["out"]
+        _check(lib().rc_gpu_sample_row(self.hg.mirror.buffer_of(out).ptr, out.shape[-1], d.cfg.logit_cap,
+                                       float(t), float(u or 0.0), d._sample_buf.ptr))
+        _check(lib().rc_gpu_d2h(d._sample_host.ctypes.data, d._sample_buf.ptr, 4))
+        return int(d._sample_host[0])
+
+    def __array__(self, dtype=None, copy=None):
+        if self._host is None:
+            self._live()
+            self.hg.download("out")
+            cap = self.dev.cfg.logit_cap
+            self._host = np.tanh(self.hp.names["out"][0] / cap) * cap
+        return self._host if dtype is None else self._host.astype(dtype, copy=False)
+
+    def reshape(self, *shape):
+        return np.asarray(self).reshape(*shape)
+
+
+# The BF12 products of a verify group (2 to 4 tokens) of at most 4096 rows on the CUDA cores, a visit's in one
+# launch (runner.cu bf12_grp_cc; the 3090: a verify of 2 tokens 23.0 -> 21.2 ms). The runner reads it once, at
+# the first launch; RECLANK_GPU_BF12_GRP_CC=0: the tensor cores.
+os.environ.setdefault("RECLANK_GPU_BF12_GRP_CC", "1")
+
+# The drafter's local layers as vLLM runs them (vllm/models/inkling2/nvidia/dspark.py, with Thinking Machines; and
+# llama.cpp's DSpark): the block not causal, the context the 1024 positions before the block's start. The P6000,
+# 4 chats of 160 tokens with thinking on and off, 7 drafts: 1.57 / 1.61 -> 1.73 / 1.77 accepted a round.
+# RECLANK_INK_DS_BIDIR=0: the reading of SGLang's defaults before (the block causal, 1023 positions).
+DS_BIDIR = os.environ.get("RECLANK_INK_DS_BIDIR", "1") != "0"
+# The Markov steps' argmax by DS_MK_NB blocks with the fold's bias in it (runner.cu k_ds_markov_mb: the 3090,
+# 85 us a step by one block, and a GP_ADD of 200058 less); RECLANK_INK_DS_MK=0: one block and the add.
+DS_MK = os.environ.get("RECLANK_INK_DS_MK", "1") != "0"
+DS_MK_NB = 128      # (step.cuh)
 
 class InklingDraftGPU:
     """The drafter of Inkling 2 Mini on the GPU (models/inkling2/dspark.py has the NumPy reference and the
     semantics): its context is written by the target's programs (compile_inkling2_step with cfg.dspark); a draft
     is one program: the block [the anchor's embedding, mask_embed x 7] at pos through the 3 layers (INK_DPREP, the
-    block's keys into the drafter's caches at pos .. pos + 7, INK_ATTN: the full layer over the context and the
-    whole block, the local ones causal with the window from the block's start), the final norm, the head on rows
-    1 .. 7, then the 7 Markov steps (DS_GATHER of markov_w1, rnn_proj, INK_RNN, fold, DS_MARKOV: the argmax)."""
+    block's keys into the drafter's caches at pos .. pos + 7, INK_ATTN: every layer over the whole block, the full
+    one over the context, the local ones over the 1024 positions before the block's start: DS_BIDIR), the final
+    norm, the head on rows 1 .. n, then the n Markov steps (DS_GATHER of markov_w1, rnn_proj, INK_RNN, fold,
+    DS_MARKOV: the argmax): a program for each count n of drafts (the block stays 8 rows: its attention is not
+    causal, so the masks after row n change rows 1 .. n)."""
 
     def __init__(self, dev):
         self.dev, self.m = dev, dev.model
         self.ds = self.m.cfg.dspark
-        self.prog = None
+        self.progs = {}
+        self.last_n = 0
+        # (the drafts of a sampled request: DS_MARKOV's Gumbel-max, rejection sampling; core/speculative.stream)
+        self.samples = DS_MK
 
-    def _program(self):
+    def _program(self, n):
         from reclank.ir import program as P
         from reclank.models.inkling2.program import DRING, FRING
         dev, m, ds, cfg = self.dev, self.m, self.ds, self.m.cfg
@@ -287,9 +392,11 @@ class InklingDraftGPU:
             prog.emit(P.INK_DPREP, k, F(b + "attn_k_norm.weight"), prog.slot("DK.%d" % i), pos, B, ds.nkv, ds.hd,
                       ds.theta, eps, 1, 1, ring)
             prog.emit(P.INK_DPREP, v, None, prog.slot("DV.%d" % i), pos, B, ds.nkv, ds.hd, ds.theta, eps, 0, 1, ring)
+            # (the local layers: INK_ATTN's window counts the anchor, so 1025 for the 1024 positions before it)
+            lwin = ds.window + 1 if DS_BIDIR else ds.window
             prog.emit(P.INK_ATTN, qo, dummy, prog.slot("DK.%d" % i), prog.slot("DV.%d" % i), dummy, nosink, pos, att, B,
-                      ds.nh, ds.nkv, ds.hd, 0, 0, ds.window if loc else 0, 1.0 / float(np.sqrt(ds.hd)), ring,
-                      0 if loc else 1, 1 if loc else 0)
+                      ds.nh, ds.nkv, ds.hd, 0, 0, lwin if loc else 0, 1.0 / float(np.sqrt(ds.hd)), ring,
+                      1 if (DS_BIDIR or not loc) else 0, 1 if loc else 0)
             lin(b + "attn_output.weight", att, o, B)
             prog.emit(P.ADD, x, o, x, B * H)
             prog.emit(P.RMS_NORM, x, F(b + "ffn_norm.weight"), a, B, H, eps)
@@ -300,14 +407,17 @@ class InklingDraftGPU:
             prog.emit(P.ADD, x, d, x, B * H)
         h = z(B, H)
         prog.emit(P.RMS_NORM, x, F("dspark.output_norm.weight"), h, B, H, eps)
-        base = z(B - 1, V)
-        lin("lm_head", h[1:], base, B - 1)
+        base = z(n, V)
+        lin("lm_head", h[1:1 + n], base, n)
         f_rnn, state, cat, pr, lat, bias = z(H), z(R), z(2 * R + 2 * H), z(1, 3 * R), z(1, R), z(1, V)
         zero = z(R)
         prog.emit(P.DS_GATHER, prog.slot("fr.0"), frow, 0, f_rnn, H)
         prog.emit(P.COPY, zero, state, state.nbytes)
         w1 = F("dspark.markov_w1.weight")
-        for i in range(B - 1):
+        part = np.zeros(2 * DS_MK_NB + 1, np.float32)
+        rs = np.zeros(4, np.float32)       # (the temperature, the seed's two words: draft's temp and seed)
+        prog.names["rs"] = rs
+        for i in range(n):
             prog.emit(P.COPY, state, cat[:R], state.nbytes)
             prog.emit(P.DS_GATHER, w1, ids, i, cat[R:2 * R], R)
             prog.emit(P.COPY, h[i + 1], cat[2 * R:2 * R + H], 4 * H)
@@ -316,21 +426,40 @@ class InklingDraftGPU:
             prog.emit(P.ADD, pr, F("dspark.markov_rnn.bias").reshape(1, -1), pr, 3 * R)
             prog.emit(P.INK_RNN, pr, state, lat, R)
             lin("dspark.markov_fold.weight", lat, bias, 1)
-            prog.emit(P.ADD, bias, F("dspark.markov_fold.bias").reshape(1, -1), bias, V)
-            prog.emit(P.DS_MARKOV, base, bias, ids, i, V)
-        prog.keep += [base, bias, h, ids, frow]
+            if DS_MK:
+                prog.emit(P.DS_MARKOV, base, bias, ids, i, V, part, F("dspark.markov_fold.bias"), rs,
+                          float(cfg.logit_cap))
+            else:
+                prog.emit(P.ADD, bias, F("dspark.markov_fold.bias").reshape(1, -1), bias, V)
+                prog.emit(P.DS_MARKOV, base, bias, ids, i, V)
+        prog.keep += [base, bias, h, ids, frow, part, rs]
+        prog.names["base"] = base
         prog.tokens = B
         prog = prog.finish()
         from reclank.backends.cuda.runtime import GPUProgram
         return prog, GPUProgram(prog, graph=True, mirror=dev.g.mirror)
 
-    def draft(self, cache, token, pos, n, eos_ids=()):
-        """The drafts after token at pos (the target holds the rows before pos): at most 7."""
+    def qrows(self):
+        """The device address of the last draft's rows of logits (before the softcap: [n, V], row j the logits of
+        draft j) and n."""
+        prog, g = self.progs[self.last_n]
+        return g.mirror.buffer_of(prog.names["base"]).ptr, self.last_n
+
+    def draft(self, cache, token, pos, n, eos_ids=(), temp=0.0, seed=0):
+        """The drafts after token at pos (the target holds the rows before pos): at most 7. temp > 0 (DS_MK): each
+        sampled from softmax(softcap(logits) / temp), the noise from seed (64 bits); else the best."""
         from reclank.models.inkling2.program import FRING
-        if self.prog is None:
-            self.prog = self._program()
-        prog, g = self.prog
+        n = max(1, min(int(n), self.ds.block - 1))
+        if n not in self.progs:
+            self.progs[n] = self._program(n)
+        prog, g = self.progs[n]
+        self.last_n = n
         dev, m = self.dev, self.m
+        if DS_MK:
+            rs = prog.names["rs"]
+            rs[0] = temp if temp and temp > 0 else 0.0
+            rs[1:3] = np.array([seed & 0xffffffff, (seed >> 32) & 0xffffffff], np.uint32).view(np.float32)
+            g.upload("rs")
         x = prog.names["x"]
         x[0] = m.embed([token])[0]
         x[1:] = m.F("dspark.mask_embed")[None]

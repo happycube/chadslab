@@ -427,12 +427,23 @@ same bit for bit, on Inkling's matrices (3072 x 2304 etc.) too.
 
     | Variant | Mean | Counts 0..7 |
     |---|---|---|
-    | taps entering visits, embed_norm (kept) | 1.60 | [16, 11, 12, 2, 1, 2, 1, 2] |
+    | taps entering visits, embed_norm, the local layers not causal (kept) | 1.64 | [16, 12, 10, 3, 1, 1, 1, 3] |
+    | the local layers causal over 1023 positions (kept until 2026-11-21) | 1.60 | [16, 11, 12, 2, 1, 2, 1, 2] |
     | taps = the visits' outputs | 1.49 | |
     | the embedding without embed_norm | 1.21 | |
     | the Markov cell on the hidden before the final norm | 1.51 | |
-    | the local layers not causal | 1.64 | |
     | no Markov head | 0.64 | |
+
+  - vLLM's Inkling2 DSpark (vllm/models/inkling2/nvidia/dspark.py, loop.py and speculator.py; its recipe
+    names Thinking Machines) and llama.cpp's (ggml-org PR 32218, in unsloth's build b12588-mix-c0c3de8)
+    agree with this reference on the taps (the partial block entering visits 5, 23 and 41, and the final
+    normed state), the per-layer mixes and their context K/V, the anchor through embed_norm, f_rnn of the
+    last committed row, the Markov head and the fold. They differ from what was read from SGLang's
+    defaults on one point: the local layers see the whole block (not causal) and the 1024 positions
+    before its start. That is the default since 2026-11-21 (RECLANK_INK_DS_BIDIR=0 restores the old
+    form): on the P6000, 4 chats of 160 tokens, thinking on and off, 7 drafts 1.57 / 1.61 -> 1.73 / 1.77
+    accepted a round, 3 drafts 1.33 / 1.34 -> 1.37 / 1.43 (46-48% of the drafts; a llama.cpp tester
+    reported 51% with 3 drafts on an RTX 5070 Ti).
 
 - **On the GPU:**
   - **The target's programs** (cfg.dspark) tap visits 5, 23, 41 and xn, and write the drafter's
@@ -626,13 +637,91 @@ it has no mixed groups (QwenGPU.no_mix, _pool_layer_count: their defaults as bef
 a context of 57344 before, 131072 now (163840: 123 of 128 a layer). At 131072, filled: a prefill of 128000 tokens
 134 s (952 tok/s), decode at 128000 51 tok/s, then the vision tower (432 and 1024 tiles) with 0.93 GB free.
 
+**The sampler on the GPU (2026-11-21).** The server's default (temperature 1.0, no top_k or top_p) sampled
+on the host: the whole row (200058 logits) to the host, its softcap, a float64 softmax and rng.choice, 5.5 ms
+a token beside a step of 11-13 ms (dsh saw ~55 tok/s). Now a step's logits stay on the GPU
+(Inkling2GPU.logits_dev, DevLogits; InklingEngine._step): with the temperature alone or greedy, Sampler takes
+the token there (k_sample_row: one block, the softcap, the max, the parts' sums and their scan, the inverse CDF
+at the host's uniform, the one draw of rng.choice: the generator's stream as before); other settings take
+np.asarray of the row. scripts/check_inkling2_sample.py: on 24 steps of the chat, greedy as np.argmax each
+time, 0 of 72000 draws at T = 1.0 and 0.6 differ from the host's; a pick 0.28 ms against 3.5. The server
+(700 new tokens, measured twice): T = 1.0 59.4 -> 75.7 tok/s at 725 tokens, 56.4 -> 70.1 at 16K; greedy
+73.4 -> 76.5, 68.5 -> 70.5 (no row to the host). RECLANK_INK_GPU_SAMPLE=0: as before.
+
+**Other counts of the loop's passes (2026-11-21).** `--loops N` (Config passes, Inkling2Prog passes; HF's
+loop_num_passes: the same weights each pass, no weight of a pass); the drafter refuses another count (its taps,
+5, 23, 41, 48, are visits of 3 passes). scripts/check_inkling2_loops.py on the chat's prompt and its greedy
+steps against Inkling2Model(n_passes): 3 passes KL median 5.4e-12, max 5.0e-6 (13 rows); 6 passes 3.4e-7, max
+2.5e-2 (25 rows: the error does not grow with the steps, spikes at a few rows between 1e-8 and 1e-10, the
+rounding through 36 more visits), top-1 25/25. 6 passes: 84 visits, a step 22.6 ms against 13.5; 56 KB of
+cache a token (14 full visits); every expert on the 3090 up to --ctx 81920 (86016: 127 of 128); an 80K
+prompt in 136 s (584 tok/s), decode 33 tok/s there, 44 at a short context; then the cat image (0.6 GB free).
+
+**The drafter's rounds on the 3090 (2026-11-22, after the merge of inkling-pascal).**
+- **Acceptance:** a line-by-line comparison with vLLM's Inkling2 DSpark (origin/HEAD b976fff86a: inkling2/nvidia/
+  dspark.py, loop.py, v1/worker/gpu/spec_decode/dspark) found no difference in the taps, the mixes, the context
+  K/V, the anchor, the rope, the masks (after ba161db), the Markov head, or the conditioning after a rejection.
+  Greedy on the chat: 0.69 / 1.06 / 1.34 / 1.69 accepted for 1 / 2 / 3 / 7 drafts, what the drafter does on this
+  text. vLLM's tests have no Inkling figure (its recipe: 7 drafts). The one difference is sampled requests: vLLM
+  samples the drafts from the draft's distribution and accepts by rejection sampling; reclank drafts the argmax and
+  keeps a draft equal to the target's sample (exact). On the reference at T = 1.0: 0.64 / 1.19 / 1.62 (exact)
+  against 0.64 / 1.25 / 1.69 (rejection) for 1 / 3 / 7; the same at T = 0.6.
+- **Where a round went** (runtime per-record profile; a step 12.9 ms): a verify of 2 tokens 23.0 ms, of 4 31.5.
+  From 1 token to 2: the experts +2.4 ms (each token its own 8 of 128 a visit), the small records the step
+  fuses (k_ink_resn, k_ink_chain: attention residuals, norms, adds, the router) launched alone +3.8, the BF12
+  products of at most 4096 rows on the tensor cores one launch each +3. The draft of 7 3.8 ms: the head of 7
+  rows 0.92, 7 folds of 200058 x 256 0.75, 7 argmaxes by one block 0.6.
+- **Changed:**
+  - runner.cu bf12_grp_cc (RECLANK_GPU_BF12_GRP_CC=1, set by models/inkling2/gpu.py): those products of 2 to 4
+    tokens on the CUDA cores in k_kq_linear_bf12_rn's batches (the Pascal branch's): a verify of 2 23.0 -> 21.2
+    ms, of 4 31.5 -> 30.4 (8 tokens were slower: 58.0 -> 60.2, so they keep the tensor cores);
+  - k_ds_markov_mb: the argmax by 128 blocks, the fold's bias in it; a draft program for each count n (the head
+    and the Markov steps of n rows): a draft of 7 3.35 ms, of 3 2.70, of 1 2.41.
+  - check_inkling2_dspark N = 160 (plain 77.2 tok/s): 1 draft 66.2 -> 76.1, 2 71.3 -> 77.9, 3 72.6 -> 77.2,
+    7 57.6 -> 57.8; the tokens of plain decode.
+- **Then (the same day):**
+  - k_ink_resn over the rows of a small group (a row of 32 blocks a row, each row the step's code): a verify of
+    2 21.3 -> 19.5 ms, of 3 25.9 -> 24.3, of 4 30.5 -> 28.9;
+  - rejection sampling of sampled drafts (core/speculative reject_temp; the drafts by the Gumbel-max in
+    k_ds_markov_mb, rc_gpu_spec_accept on the GPU; check_inkling2_reject.py): the exact rule had sampled each
+    verify row on the host;
+  - check_inkling2_dspark (greedy, N = 160): 1 / 2 / 3 drafts 82.9 / 83.6 / 81.9 tok/s, plain 77.7;
+    check_inkling2_reject (T = 1.0, N = 192): 76.3 / 83.3 / 85.1, plain 79.1 (the exact rule 56.9 at 2,
+    53.6 at 3);
+  - Bolt with bf12_grp_cc at 8 tokens: no gain (its rounds 36.1-37.6 -> 36.7-38.8 ms), so off there.
+- **Through the server** (--ctx 114688, the most with the drafter and every expert; 700 tokens at T = 1.0,
+  thinking high, twice): plain 74.4 / 74.8 / 73.9 tok/s; --mtp 3 81.1 / 74.3 / 60.1 (54% / 47% / 32% of the
+  drafts kept); --mtp 2 78.3 / 76.1 / 63.4. The drafter gains on code and loses on prose with thinking: off by
+  default.
+- **Then (2026-11-23):**
+  - k_ink_chain, k_ink_mixn and k_ink_router over the rows of a small group (a row of blocks a token, each row
+    the step's code): the QR and its convs, the gate mixes and their norms, the router and its choices of a
+    verify in one launch each (the router's rows of more than one token: Inkling's only, gg_moe_rot bit 16);
+  - the commit (GP_INK_CONV_STATE of the 192 convs): a CUDA graph, the records by 13 a launch
+    (k_ink_conv_state_n, gridDim.y; RECLANK_GPU_INK_CSB=0 one a launch), the bind only when the states'
+    buffers change (else nreal): 0.93 -> 0.17 ms a round;
+  - a verify round (the verify, the argmax of its rows, the commit; vtime): 2 tokens 18.57 -> 17.33 ms, 3
+    22.85 -> 21.57, 4 27.03 -> 25.73; a step 12.85 the same. The profile (per record, synced) of a verify of 2
+    against a step now differs only in the experts (+2.3 ms), attention (+0.2) and the message gates'
+    downs (+0.2);
+  - AdaptiveDrafts with 0 as a choice (a round of a plain step; its row sampled on the GPU, RowPicker's
+    dev_row); rounds of no drafts keep the acceptance (the old rounds weigh less, down to one round), a probe
+    of drafts after 16 of them, the wait doubling up to 64. The server's --mtp N: 0 .. N each round
+    (RECLANK_MTP_ADAPT=0: N);
+  - check_inkling2_dspark (greedy, N = 160; plain 77.0): 1 / 2 / 3 drafts 87.7 / 87.9 / 85.4 tok/s, 0 .. 3
+    87.3; the tokens of plain decode. check_inkling2_reject PASS, check_inkling2_gpu PASS;
+  - through the server (--ctx 114688, 700 tokens at T = 1.0, thinking high, twice): plain 74.2 / 74.5 / 73.6,
+    --mtp 3 85.7 / 79.4 / 71.2 and 74.0 / 82.8 / 71.0 (the prose -4%, was -19%): still off by default.
+
 ## 8. Where it stands (2026-11-21)
 
 Phases 0-8 done.
 - **The server:** text, images (the tower on the GPU), tools, reasoning, the drafter as an option (--mtp N).
   Every expert on the 3090; the longest context 131072 (scripts/serve_inkling2.sh --ctx 131072).
 - **Speed:**
-  - decode ~76 tok/s at 1000 tokens of context (11.8 ms of GPU a step; the drafter no longer gains);
+  - decode ~76 tok/s at 1000 tokens of context (11.8 ms of GPU a step; the drafter about the same: 2 drafts
+    77.9 against 77.2, greedy, section 7, 2026-11-22), the
+    server's sampling too (on the GPU); 70 at 16K;
   - a prompt 1400 tok/s (2000 tokens; 1330 at 13000);
   - an image's tower 0.1-0.8 s on the GPU.
 - **Next, by gain:**
@@ -640,3 +729,59 @@ Phases 0-8 done.
   2. the BF12 products at 590-675 GB/s (the head's tensor cores reach 850);
   3. the attention's latency (19 us a visit at 1000 keys for 4 MB);
   4. the think budget (ThinkGuard does not see a think part the model opens itself).
+
+## 9. On the Quadro P6000 (Pascal, sm_61, 2026-11-21)
+
+The port runs on the P6000 as it is: every tensor-core path is behind `gg_caps.tc`. check_inkling2_gpu,
+check_inkling2_ops, check_inkling2_dspark and check_inkling2_vision_gpu all PASS. The server (text, tools,
+images) works through `scripts/serve_inkling2.sh`. All 128 experts of each layer stay on the card.
+
+The work for Pascal (all at a 175 W limit; the kernels take these paths only without the tensor cores, so the
+3090 keeps its own):
+
+| Part | Change | Before | After |
+|---|---|---|---|
+| prompt attention | `k_ink_attn_f`: FlashAttention on the CUDA cores in float32, a block per (key head, 8 queries) with the 3 heads' rows, key tiles of 32 staged as float32, the bias from the tile's own distances (RECLANK_GPU_INK_ATTN_F) | 1.70 s | 0.58 s |
+| prompt attention residuals | `k_ink_attn_res_w`: a warp a row (RECLANK_GPU_INK_ARW) | 0.74 s | 0.10 s |
+| prompt NVFP4 experts | `kt_tile_dp4a_nu`: only the 16-row slices a tile has (Inkling's tiles are ~60% full); the weights' words read once for both int8 planes of x. The same bits | 2.42 s | 1.73 s |
+| prompt BF12 products | `k_kq_gemm_f_n`: a visit's small independent products in one launch (up to 1024 rows: rel+sink, k+v, the message downs, forget and gain); 64-token tiles when a launch has fewer blocks than SMs. The same bits | 1.21 s | 0.99 s |
+| step BF12 rows of 64 columns | several rows a warp (`bf12_lanes`): the message gates' forget and gain. The same bits | 1.8 ms | 0.6 ms |
+| step BF12 rows | the rows' words by `ld.global.cg` (`kq_ldw16`, see the loads below). The same bits | head 2.31 ms | 2.01 ms |
+| drafter and verify BF12 products (2 to 8 tokens) | `k_kq_linear_bf12_r` (4 rows a warp) with x by `ld.global.ca` and the rows by `ld.global.cg`, 4 blocks an SM; `k_kq_linear_bf12_rn` batches a visit's q, rel, sink, gate, k and v in one launch. The bits of a token alone | draft 17 ms, a verify of 3 tokens 58 ms | 10 ms, 51 ms |
+| attention residuals of a step or a small group | `k_ink_attn_res` and `k_ink_chain` at 64 registers (`INK_AR_BOUNDS`: `__maxnreg__`; ptxas gave their 1024-thread bound 32 and spilled 400 bytes). The same bits | 43 us | 17-19 us |
+
+(The prompt figures are for 2000 tokens.)
+
+- **Prompts:** 2000 tokens 295 -> 463 tok/s, 8000 tokens 229 -> 425 tok/s. The KL against the float32 reference is
+  as good as before or better (doc median 6.3e-4 -> 5.1e-4).
+- **Decode:** ~31 -> 34.1 tok/s at 1000 tokens of context (check_inkling2_dspark's plain decode).
+- **The drafter** still loses here: 24.5 -> 30.6 tok/s with 2 drafts, 29.2 with 3, against 34.1 plain (the same
+  tokens). On the chats it accepts about 46% of 3 drafts and 1.75 of 7 (vLLM's masks, phase 6), and each draft
+  verified costs about a third of a step: a token's 8 of 128 experts are seldom another's, so a verify
+  of 3 tokens reads about 3 times a step's expert bytes (the experts 21 ms of its 51). Only better acceptance
+  would make it pay. The Gemma 4 12B's BF12 file gains from the same kernels: plain +4%, with its drafter +6%
+  (31-33 tok/s on the 4 chats of a test, the same texts).
+- **Loads on Pascal:** build.py builds sm_6x with `-Xptxas -dlcm=ca` (global loads cached in L1). A record's
+  pointers (`DP`, from `di`'s select of a slot or a value) are generic to nvcc, so a plain load of one is an
+  `LD`, which `-dlcm=ca` does not reach, and every row read x from L2 (`__builtin_assume(__isGlobal(p))` does
+  not change that). The kernels above say what they want by `__ldca` (x, read again) and `__ldcg` (the rows,
+  read once), on Pascal alone. `di` itself stays: Pascal's L1 is not coherent across SMs, and a last block's
+  reduction (`ink_nvx_sum`) would read stale lines. A standalone benchmark needs the library's flags
+  (`-Xptxas -dlcm=ca -DRC_GPU_CC=61 -DRC_NO_SM80`), or it measures other code.
+- **What a step spends (31 ms):** BF12 products 11.5 ms at 210-300 GB/s; NVFP4 experts (`k_ink_nvx`) 8.9 ms at
+  146-198 GB/s; attention 3.5; `k_ink_resn` 2.6; the small fused kernels 3.2.
+- **Tried on `k_ink_nvx` without gain:**
+  - loading the weights first;
+  - more blocks an SM under 64 registers;
+  - `__ldg`;
+  - staging the weights in shared memory by 16-byte loads (3 blocks an SM).
+
+  Retested with the library's flags and the kernel itself on a synthetic pool of experts (the earlier probe, 297
+  GB/s for 16-byte loads against 228, was built without `-dlcm=ca`): a warp to 2 blocks by 16-byte loads is
+  slower (99-101 us against 93), so are `__ldg` and `__ldcg` for the weights and a cap of 56 registers. The
+  prologue's chain of loads (the record, the pair's expert, its slot, the pool's segment, then x a word at a
+  time) costs about 10% there, but reading it all at once gained 1-2% in the model; it is as it was.
+- **Profiling on this box:** ncu does not support Pascal, and nvprof fails on driver 580. `nsys
+  --cuda-graph-trace=node` faults in prefill groups, so trace prompts with graphs off.
+- **Failing on master already, not from this work:** check_mxf8 (MXFP8 linears of 64+ tokens) and check_nvx_hot
+  (a GPU group against the CPU's).

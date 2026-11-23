@@ -105,6 +105,10 @@ def parser():
                         "the GPU and RECLANK_MTP_STOP 0.9, 2 when less than 1.5 GB of the GPU is left after "
                         "the weights, 0 on a card of less than 8 GB; Qwen3.8: 3; Hy4-flash: off, 1 its MTP block's "
                         "draft; 0: off, no drafter)")
+    g.add_argument("--loops", type=int, default=None,
+                   help="Inkling 2 Mini: the passes of its looped layers 6-17 (default the checkpoint's 3; the "
+                        "same weights each pass). More passes: more compute a token (6: 84 layer visits against "
+                        "48) and a larger cache a token; the drafter (--mtp) needs the default")
     g.add_argument("--mtp-dtype", choices=("int4", "int8", "f32"), default=None)
     g.add_argument("--mtp-accept", choices=("exact", "in_set"), default="exact")
     g.add_argument("--mtp-floor", type=float, default=None)

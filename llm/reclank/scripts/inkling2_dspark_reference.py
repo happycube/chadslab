@@ -45,7 +45,7 @@ def main():
     def raw_embed(ids):
         return np.stack([ref.st.get_row("model.llm.embed.weight", int(t)) for t in ids])
     variants = [("visits", (5, 23, 41, 48), "norm", {}), ("visits", (5, 23, 41, 48), "norm", {"markov_hidden": "x"}),
-                ("visits", (5, 23, 41, 48), "norm", {"local_causal": False}),
+                ("visits", (5, 23, 41, 48), "norm", {"local_causal": True}),
                 ("visits", (5, 23, 41, 48), "norm", {"markov": False})]
     if os.environ.get("ALL"):
         variants += [("visits", (5, 23, 41, 48), "raw", {}), ("out", (6, 24, 42, 48), "norm", {})]

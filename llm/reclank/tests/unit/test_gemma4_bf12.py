@@ -160,3 +160,36 @@ def test_gpu_products():
         bound = 1e-4 if t > 8 and R.has_tc() else 2e-5
         assert err < bound, (t, err, bound)
         g.close()
+
+
+@pytest.mark.skipif(R is None, reason="no CUDA device")
+@pytest.mark.parametrize("cols", [64, 128, 256])
+def test_gpu_short_rows(cols):
+    """GP_KQ_LINEAR of BF12 rows of fewer than 512 columns (bf12_lanes: several rows a warp; Inkling's
+    message gates' 2304 x 64): against float64, and a token among 4 gets the bits of the token alone (a
+    verify group's rows those of a step)."""
+    from reclank.ir import program as P_
+    from reclank.backends.cuda.runtime import GPUProgram
+    rng = np.random.default_rng(4)
+    rows = 2304
+    w16 = _bf16(rng, (rows, cols))
+    w = np.ascontiguousarray(cops.kq_bf16_to_bf12(w16, cols)[0].reshape(-1))
+    wf = ops.bf16_to_f32(w16).astype(np.float64)
+    x = rng.standard_normal((4, cols)).astype(np.float32)
+    got = {}
+    for t in (1, 4):
+        p = P_.Program()
+        xt = np.ascontiguousarray(x[:t])
+        out = np.zeros((t, rows), np.float32)
+        p.names.update(x=xt, out=out)
+        xq = (np.zeros((t, cols), np.int8), np.zeros((t, cols // 32), np.float32), np.zeros((t, cols // 16), np.float32))
+        p.emit(P_.KQ_LINEAR, *xq, xt, w, BF12, rows, cols, t, out)
+        p = p.finish()
+        g = GPUProgram(p, graph=False)
+        g.run()
+        got[t] = np.empty_like(out)
+        g.mirror.buffer_of(p.names["out"]).download(got[t])
+        g.close()
+        ref = xt.astype(np.float64) @ wf.T
+        assert np.abs(got[t] - ref).max() / np.abs(ref).max() < 1e-5, (cols, t)
+    assert np.array_equal(got[1][0].view(np.uint32), got[4][0].view(np.uint32)), cols

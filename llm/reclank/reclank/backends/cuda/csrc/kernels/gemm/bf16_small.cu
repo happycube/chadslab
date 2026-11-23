@@ -108,32 +108,62 @@ __global__ void __launch_bounds__(32 * KQ_SPLIT) k_kq_linear_split_bf16(const gp
         DP(float, 9)[(size_t)threadIdx.x * rows + row] = sm;
     }
 }
+/* Block b's rows of GP_KQ_LINEAR record r (KQ_BF12, 1 to NT tokens): a warp a row (kq_bf12_row), or
+ * 32 / bf12_lanes(cols) rows of short ones, a lane a 16 of a row */
 template <int NT>
-__global__ void __launch_bounds__(32 * KQ_RPB, NT == 1 ? BF12_MINB : 1) k_kq_linear_bf12(const gp_rec *r, const int64_t *e)
+__device__ __forceinline__ void kq_bf12_block(const gp_rec *r, const int64_t *e, int b)
 {
-    PDL_START();
-    int row = blockIdx.x * KQ_RPB + threadIdx.x / 32;
-    int rows = DI(6), cols = DI(7), t = DI(8);
-    if (row >= rows) {
-        return;
-    }
+    const int rows = DI(6), cols = DI(7), t = DI(8), g = bf12_lanes(cols), lane = threadIdx.x % 32;
     float sum[NT];
     #pragma unroll
     for (int j = 0; j < NT; ++j) {
         sum[j] = 0.f;
     }
-    kq_bf12_row<NT>(DP(const uint8_t, 4) + (size_t)row * kq_row_bytes(KQ_BF12, cols), DP(const float, 3),
-                    cols, t, 0, 1, sum);
+    if (g == 32) {
+        const int row = b * KQ_RPB + threadIdx.x / 32;
+        if (row >= rows) {
+            return;
+        }
+        kq_bf12_row<NT>(DP(const uint8_t, 4) + (size_t)row * kq_row_bytes(KQ_BF12, cols), DP(const float, 3),
+                        cols, t, 0, 1, sum);
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            float v = sum[j];
+            for (int o = 16; o > 0; o >>= 1) {
+                v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+            }
+            if (lane == 0 && j < t) {
+                DP(float, 9)[(size_t)j * rows + row] = v;
+            }
+        }
+        return;
+    }
+    const int sub = lane % g, row = (b * KQ_RPB + threadIdx.x / 32) * (32 / g) + lane / g;
+    if (row < rows) {
+        const uint8_t *w = DP(const uint8_t, 4) + (size_t)row * kq_row_bytes(KQ_BF12, cols);
+        const int c = 16 * sub;
+        uint32_t pw[8];
+        kq_bf12_dec16(kq_ldw16(w + c), kq_ldw16(w + cols + 16 * (c >> 5)), kq_ldw1(w + cols + cols / 2 + (c >> 5)),
+                      sub & 1, pw);
+        kq_bf12_fma16<NT>(pw, DP(const float, 3), cols, c, t, sum);
+    }
     #pragma unroll
     for (int j = 0; j < NT; ++j) {
         float v = sum[j];
-        for (int o = 16; o > 0; o >>= 1) {
+        for (int o = g / 2; o > 0; o >>= 1) {
             v += __shfl_xor_sync(RC_FULL_MASK, v, o);
         }
-        if (threadIdx.x % 32 == 0 && j < t) {
+        if (sub == 0 && row < rows && j < t) {
             DP(float, 9)[(size_t)j * rows + row] = v;
         }
     }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(32 * KQ_RPB, NT == 1 ? BF12_MINB : 1) k_kq_linear_bf12(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    kq_bf12_block<NT>(r, e, blockIdx.x);
 }
 
 /* k_kq_linear_bf12 of n consecutive GP_KQ_LINEAR records in one launch (the runner's batch of a visit's
@@ -147,47 +177,26 @@ __global__ void __launch_bounds__(32 * KQ_RPB, NT == 1 ? BF12_MINB : 1) k_kq_lin
     int b = blockIdx.x;
     const gp_rec *r = r0;
     for (int k = 0; k < n; ++k) {
-        const int nb = (int)((di(r0 + k, e, 6) + KQ_RPB - 1) / KQ_RPB);
+        const int rpb = bf12_rpb((int)di(r0 + k, e, 7));
+        const int nb = (int)((di(r0 + k, e, 6) + rpb - 1) / rpb);
         if (b < nb) {
             r = r0 + k;
             break;
         }
         b -= nb;
     }
-    int row = b * KQ_RPB + threadIdx.x / 32;
-    int rows = DI(6), cols = DI(7), t = DI(8);
-    if (row >= rows) {
-        return;
-    }
-    float sum[NT];
-    #pragma unroll
-    for (int j = 0; j < NT; ++j) {
-        sum[j] = 0.f;
-    }
-    kq_bf12_row<NT>(DP(const uint8_t, 4) + (size_t)row * kq_row_bytes(KQ_BF12, cols), DP(const float, 3),
-                    cols, t, 0, 1, sum);
-    #pragma unroll
-    for (int j = 0; j < NT; ++j) {
-        float v = sum[j];
-        for (int o = 16; o > 0; o >>= 1) {
-            v += __shfl_xor_sync(RC_FULL_MASK, v, o);
-        }
-        if (threadIdx.x % 32 == 0 && j < t) {
-            DP(float, 9)[(size_t)j * rows + row] = v;
-        }
-    }
+    kq_bf12_block<NT>(r, e, b);
 }
 
-/* k_kq_linear_bf12 for 2 to NT tokens on R rows a warp: the words of the R rows decoded, then each
- * token's 16 values of x loaded once for the R rows (k_kq_linear_bf12<NT> reads x again for each row:
- * 8 tokens are 160 KB, more than an SM's L1, so every row read them from L2: 0.75 ms more a token on
- * DeepSeek V4.1's head of 129280 x 5120). Each row and token gets the operations of kq_bf12_row in
- * its order: the bits of a token alone (k_kq_linear_bf12<1>, a verify group's rows those of a step). */
+/* Block b's rows of GP_KQ_LINEAR record r (KQ_BF12, 2 to NT tokens) on R rows a warp: the words of the R rows
+ * decoded, then each token's 16 values of x loaded once for the R rows (kq_bf12_block reads x again for each
+ * row: 8 tokens are 160 KB, more than an SM's L1, so every row read them from L2: 0.75 ms more a token on
+ * DeepSeek V4.1's head of 129280 x 5120). Each row and token gets the operations of kq_bf12_row in its order:
+ * the bits of a token alone (k_kq_linear_bf12<1>, a verify group's rows those of a step). */
 template <int NT, int R>
-__global__ void __launch_bounds__(32 * KQ_RPB, 1) k_kq_linear_bf12_r(const gp_rec *r, const int64_t *e)
+__device__ __forceinline__ void kq_bf12_rblock(const gp_rec *r, const int64_t *e, int b)
 {
-    PDL_START();
-    int row0 = (blockIdx.x * KQ_RPB + threadIdx.x / 32) * R;
+    int row0 = (b * KQ_RPB + threadIdx.x / 32) * R;
     int rows = DI(6), cols = DI(7), t = DI(8);
     if (row0 >= rows) {
         return;
@@ -195,6 +204,7 @@ __global__ void __launch_bounds__(32 * KQ_RPB, 1) k_kq_linear_bf12_r(const gp_re
     const size_t rb = kq_row_bytes(KQ_BF12, cols);
     const uint8_t *w0 = DP(const uint8_t, 4);
     const float *x = DP(const float, 3);
+    float *out = DP(float, 9);
     int lane = threadIdx.x % 32, h = lane & 1;
     float sum[R][NT];
     #pragma unroll
@@ -214,9 +224,9 @@ __global__ void __launch_bounds__(32 * KQ_RPB, 1) k_kq_linear_bf12_r(const gp_re
         int E[R];
         #pragma unroll
         for (int q = 0; q < R; ++q) {
-            L[q] = *(const uint4 *)(wr[q] + c);
-            H[q] = *(const uint4 *)(wr[q] + cols + 16 * (c >> 5));
-            E[q] = wr[q][cols + cols / 2 + (c >> 5)];
+            L[q] = kq_ldw16(wr[q] + c);
+            H[q] = kq_ldw16(wr[q] + cols + 16 * (c >> 5));
+            E[q] = kq_ldw1(wr[q] + cols + cols / 2 + (c >> 5));
         }
         float wv[R][16];
         #pragma unroll
@@ -233,7 +243,7 @@ __global__ void __launch_bounds__(32 * KQ_RPB, 1) k_kq_linear_bf12_r(const gp_re
         for (int j = 0; j < NT; ++j) {
             if (j < t) {
                 const float4 *x4 = (const float4 *)(x + (size_t)j * cols + c);
-                float4 a[4] = {x4[0], x4[1], x4[2], x4[3]};
+                float4 a[4] = {kq_ldx4(x4), kq_ldx4(x4 + 1), kq_ldx4(x4 + 2), kq_ldx4(x4 + 3)};
                 #pragma unroll
                 for (int q = 0; q < R; ++q) {
                     float sv = sum[q][j];
@@ -258,9 +268,47 @@ __global__ void __launch_bounds__(32 * KQ_RPB, 1) k_kq_linear_bf12_r(const gp_re
                 v += __shfl_xor_sync(RC_FULL_MASK, v, o);
             }
             if (threadIdx.x % 32 == 0 && j < t && row0 + q < rows) {
-                DP(float, 9)[(size_t)j * rows + row0 + q] = v;
+                out[(size_t)j * rows + row0 + q] = v;
             }
         }
+    }
+}
+
+/* k_kq_linear_bf12 for 2 to NT tokens on R rows a warp (kq_bf12_rblock) */
+template <int NT, int R>
+__global__ void __launch_bounds__(32 * KQ_RPB, BF12_R_MINB) k_kq_linear_bf12_r(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    kq_bf12_rblock<NT, R>(r, e, blockIdx.x);
+}
+
+/* k_kq_linear_bf12_n of 2 to NT tokens for the GPUs without the tensor cores (the runner's batches of a verify
+ * group's products): the records of BF12_RW_ROWS rows or more of 512 columns or more by kq_bf12_rblock<NT,
+ * BF12_RW> (bf12_rn_rw; bf12_rn_rpb rows a block), the rest by kq_bf12_block. The P6000, a visit of Inkling's
+ * group of 3 (q, rel, sink, gate, k and v: 8800 x 2304): 133 us, against 68 for q by k_kq_linear_bf12_r and 156
+ * for the rest by _n (a warp a row, x again for each). Each row gets the bits of a token alone. */
+template <int NT>
+__global__ void __launch_bounds__(32 * KQ_RPB, BF12_R_MINB) k_kq_linear_bf12_rn(const gp_rec *r0, const int64_t *e,
+                                                                           int n)
+{
+    PDL_START();
+    int b = blockIdx.x;
+    const gp_rec *r = r0;
+    int rw = 0;
+    for (int k = 0; k < n; ++k) {
+        const int rows = (int)di(r0 + k, e, 6), cols = (int)di(r0 + k, e, 7), rpb = bf12_rn_rpb(rows, cols);
+        const int nb = (rows + rpb - 1) / rpb;
+        if (b < nb) {
+            r = r0 + k;
+            rw = bf12_rn_rw(rows, cols);
+            break;
+        }
+        b -= nb;
+    }
+    if (rw) {
+        kq_bf12_rblock<NT, BF12_RW>(r, e, b);
+    } else {
+        kq_bf12_block<NT>(r, e, b);
     }
 }
 
@@ -276,6 +324,9 @@ template __global__ void k_kq_linear_bf12_n<8>(gp_rec const*, long const*, int);
 template __global__ void k_kq_linear_bf12_r<2, 4>(gp_rec const*, long const*);
 template __global__ void k_kq_linear_bf12_r<4, 4>(gp_rec const*, long const*);
 template __global__ void k_kq_linear_bf12_r<8, 4>(gp_rec const*, long const*);
+template __global__ void k_kq_linear_bf12_rn<2>(gp_rec const*, long const*, int);
+template __global__ void k_kq_linear_bf12_rn<4>(gp_rec const*, long const*, int);
+template __global__ void k_kq_linear_bf12_rn<8>(gp_rec const*, long const*, int);
 template __global__ void k_kq_linear_bf16<2>(gp_rec const*, long const*);
 template __global__ void k_kq_linear_bf16<4>(gp_rec const*, long const*);
 template __global__ void k_kq_linear_bf16<8>(gp_rec const*, long const*);

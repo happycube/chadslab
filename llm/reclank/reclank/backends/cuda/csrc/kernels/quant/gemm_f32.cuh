@@ -131,12 +131,28 @@ template <class DQ, int BN, bool IQG>
 __global__ void __launch_bounds__(256, 2) k_kq_gemm_f(const uint8_t *W, size_t rb, int rows, int cols, const float *X,
                                                     int t, float *O);
 
+/* 1 when tiles of 64 tokens are taken for blocks row blocks of t tokens: t <= 64, or fewer tiles of 128 than SMs
+ * (the message gates' downs of 64 x 4608, 8 blocks on 30 SMs: 1.06 -> 0.65 ms; a token's sums go in the same order
+ * either way: the same bits; 32 blocks of rel and sink lost with 64) */
+static inline int kf_bn64(int blocks, int t)
+{
+    static int sms = 0;
+    if (sms == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+            sms = 1;
+        }
+    }
+    return t <= 64 || (long)blocks * ((t + 127) / 128) < (long)sms;
+}
+
 /* the float32 GEMM of KQ_LINEAR (t > MT_MAX) for type, when it has a decoder here (else 1: k_kq_gemm) */
 template <class DQ, bool IQG>
 static void kq_gemm_f_go(const float *x, const uint8_t *w, size_t rb, int rows, int cols, int t, float *out,
                          cudaStream_t s)
 {
-    if (t <= 64) {
+    if (kf_bn64((rows + KF_BM - 1) / KF_BM, t)) {
         k_kq_gemm_f<DQ, 64, IQG><<<dim3((unsigned)((rows + KF_BM - 1) / KF_BM), (unsigned)((t + 63) / 64)), 256, 0, s>>>(
             w, rb, rows, cols, x, t, out);
     } else {
@@ -146,3 +162,17 @@ static void kq_gemm_f_go(const float *x, const uint8_t *w, size_t rb, int rows, 
 }
 int kq_gemm_f_launch(int type, const float *x, const uint8_t *w, size_t rb, int rows, int cols, int t,
                             float *out, cudaStream_t s);
+/* kq_gemm_f_launch of n <= KF_NB independent KQ_BF12 products of the same tokens in one launch (k_kq_gemm_f_n: the
+ * runner's batch of a visit's prompt products without the tensor cores, e.g. Inkling's q, rel, sink, gate, k, v:
+ * 6 launches of 8 to 192 blocks, the smallest 8 on the P6000's 30 SMs); b0[k] the first row block of product k,
+ * b0[n] their count. Returns 1 when it does not take them. */
+#define KF_NB 12
+struct kf_batch {
+    const uint8_t *w[KF_NB];
+    const float *x[KF_NB];
+    float *o[KF_NB];
+    long long rb[KF_NB];
+    int rows[KF_NB], cols[KF_NB], b0[KF_NB + 1];
+    int n;
+};
+int kq_gemm_f_batch(int type, const kf_batch &bt, int t, cudaStream_t s);

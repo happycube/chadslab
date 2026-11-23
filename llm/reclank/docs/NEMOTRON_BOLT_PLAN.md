@@ -485,3 +485,12 @@ of the model's numbers not made.
   steps 1.2-1.9e-3 (prompts in groups of 4: 1.7-2.1e-3), argmax 48/49; greedy texts part at near-ties. The same at
   262144 (93% hot). Not measured: tensor-core GPUs (the 3060; their groups whole as before), an 8-row group in
   GROUPS (56 ms: 7 ms a token against 9.5 for 4 rows; a short tail ~25% faster).
+
+**A round with the LiLiCorr drafter, where it goes (2026-11-23, the 3090, every expert hot).** A code chat: 6.22
+tokens a round, 129 tok/s (plain 12.25 ms a step). The draft 9.5 ms: the block, the head on the 7 slots and the
+top-k 5.1, the 56 candidates' embedding rows on the host 1.5, the lattice 1.5. The verify of 8 24.0 ms: against a
+step's profile, the products on the tensor cores (NM_GEMM8) +4.0 ms, the experts +4.6, the Q8_0 head 0.73 -> 1.98,
+Mamba +0.4; Bolt's small records already take all the rows (none launched a row at a time). Changed: the embedding
+rows gathered from a view of the file at once (NemotronKQ.embed; get_row a row at a time: 56 rows 1.3 -> 0.45 ms,
+the same values); three chats of 160 tokens 121.1 -> 121.5 tok/s, the same tokens (the candidates repeat: their
+rows were warm). Tried, no gain: k_kq_linear_i8's Q8_0 forms for groups (the head of 8 rows 1.97 -> 1.96 ms).

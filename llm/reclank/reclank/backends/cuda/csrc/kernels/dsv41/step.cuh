@@ -607,6 +607,9 @@ __global__ void __launch_bounds__(256) k_ds_stage_pull(const gp_rec *r, const in
 __global__ void __launch_bounds__(256) k_ds_combine(const gp_rec *r, const int64_t *e);
 __global__ void __launch_bounds__(256) k_ds_gather(const gp_rec *r, const int64_t *e);
 __global__ void __launch_bounds__(1024) k_ds_markov(const gp_rec *r, const int64_t *e);
+/* GP_DS_MARKOV with its operand 5 (part) given: DS_MK_NB blocks of 256 (step.cu) */
+#define DS_MK_NB 128
+__global__ void __launch_bounds__(256) k_ds_markov_mb(const gp_rec *r, const int64_t *e);
 __global__ void __launch_bounds__(256) k_ds_conf(const gp_rec *r, const int64_t *e);
 __global__ void __launch_bounds__(256) k_ds_embed(const gp_rec *r, const int64_t *e);
 __global__ void __launch_bounds__(256) k_ds_embed_rows(const gp_rec *r, const int64_t *e);

@@ -295,6 +295,13 @@ class NemotronKQ:
         if self._emb is None:
             rows = self._raw(n)[np.asarray(ids, np.int64)]          # bfloat16 bits
             return (rows.astype(np.uint32) << 16).view(np.float32)
+        v = getattr(self, "_emb_bits", None)
+        if v is None and hasattr(self._emb, "get_bf16") and self._emb.header[n]["dtype"] == "BF16":
+            # (the file's bfloat16 rows as a view, gathered at once: the drafter's 56 candidates 1.3 ms by get_row,
+            # one at a time; the same values)
+            v = self._emb_bits = self._emb.get_bf16(n)
+        if v is not None:
+            return (v[np.asarray(ids, np.int64)].astype(np.uint32) << 16).view(np.float32)
         return np.stack([self._emb.get_row(n, int(t)) for t in ids]).astype(np.float32)
 
     # ---- the program
