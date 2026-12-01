@@ -171,6 +171,14 @@ def plan(target, m, root, mode=None, port=None, rest=()):
     p.notes += ["warning: " + w for w in f["warn"] if not w.startswith("the download is")]
     if model.keeper:
         p.keeper = d
+    # the mmproj of an older download, under the repo's name of then (unsloth's gemma-4-26B-it-mmproj.gguf
+    # before mmproj-BF16.gguf): the one mmproj file in the folder, rather than a download of the model again
+    if "--mmproj" in p.args[:-1] and os.path.isdir(d):
+        i = p.args.index("--mmproj") + 1
+        mm = None if os.path.exists(p.args[i]) else _beside(d)
+        if mm:
+            p.notes.append("images: --mmproj %s (the table's %s is not there)" % (mm, os.path.basename(p.args[i])))
+            p.args[i] = mm
     missing = [d] if not os.path.isdir(d) else _missing_files(p.args)
     if missing:
         for x in missing:

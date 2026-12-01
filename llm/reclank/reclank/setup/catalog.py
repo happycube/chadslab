@@ -183,11 +183,11 @@ MODELS = [
           gpu=Need(36, 22, "measured on a 24 GB card: 22.9 GB at --ctx 131072 (every expert on the card); the "
                    "server in use 33 GB anonymous (about 6 GB of it 4 held conversations) beside the "
                    "checkpoint's pages (docs/INKLING2.md)", est=True),
-          min_cc=8.0,
           args="--model {d}", gpu_args="--backend cuda", model_id="inkling-2-mini",
           notes=["the longest context on a 24 GB card: add --ctx 131072 (the default 32768)",
                  "images (the tower is in the checkpoint: no --mmproj), tools, reasoning_effort none to max",
-                 "the GPU only, tested on Ampere (an RTX 3090); needs the regex and jinja2 modules",
+                 "the GPU only, tested on Ampere (an RTX 3090) and Pascal (a Quadro P6000); needs the regex and "
+                 "jinja2 modules",
                  "the drafter: --mtp N (off: slower than plain decode now)"]),
     Model("glm53-flash", "GLM-5.3-Flash (EXL3 4.05 bpw)", "chat",
           "turboderp/GLM-5.3-Flash-exl3", "GLM-5.3-Flash-exl3-4.05bpw", 165.15, "MIT", revision="4.05bpw",
