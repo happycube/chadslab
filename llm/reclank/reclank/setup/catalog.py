@@ -61,15 +61,18 @@ KINDS = ("chat", "embed", "speech", "music", "asr", "upscale", "stereo", "interp
 
 MODELS = [
     # ---- chat (python -m server, port 8080)
-    Model("gemma4-26b", "Gemma 4 26B-A4B (QAT Q4_K_XL)", "chat",
-          "unsloth/gemma-4-26B-A4B-it-qat-GGUF", "gemma-4-26B-unsloth-UD-Q4_K_XL", 15.44, "Apache-2.0 (Gemma 4)",
-          files=["gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"],
+    Model("gemma4-26b", "Gemma 4 26B-A4B (QAT Q4_K_XL, MTP drafter)", "chat",
+          "unsloth/gemma-4-26B-A4B-it-qat-GGUF", "gemma-4-26B-unsloth-UD-Q4_K_XL", 15.70, "Apache-2.0 (Gemma 4)",
+          files=["gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf", "mtp-gemma-4-26B-A4B-it.gguf"],
           gpu=Need(16, 7, "docs/MAXWELL_PLAN.md 3.5 (an 8 GB card: dense, cache and hot experts; "
                    "the cold 9 GB of experts on the CPU); models/gemma4/engine.py SMALL_CARD", est=True),
           cpu=Need(17, 0, "the file (14.2 GB) and the cache", est=True),
           args="--model {d}/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --mmproj {d}/mmproj-BF16.gguf",
-          gpu_args="--backend cuda", cpu_args="--backend cpu", first=1,
-          notes=["README Quick start: a good first model"]),
+          gpu_args="--backend cuda --drafter {d}/mtp-gemma-4-26B-A4B-it.gguf", cpu_args="--backend cpu", first=1,
+          notes=["README Quick start: a good first model",
+                 "MTP on the GPU when the drafter is in the folder (--mtp 0: off): unsloth's, -55 dB from Google's "
+                 "bf16 assistant (its q4_0 GGUF -26 dB), the bf16's acceptance; the P6000's server 55 -> 66 tok/s "
+                 "(plain decode's text)"]),
     Model("gemma4-12b", "Gemma 4 12B (QAT Q4_K_XL, MTP drafter)", "chat",
           "unsloth/gemma-4-12B-it-qat-GGUF", "gemma-4-12B-unsloth-UD-Q4_K_XL", 7.15, "Apache-2.0 (Gemma 4)",
           files=["gemma-4-12B-it-qat-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf", "mtp-gemma-4-12B-it.gguf"],

@@ -179,6 +179,14 @@ def plan(target, m, root, mode=None, port=None, rest=()):
         if mm:
             p.notes.append("images: --mmproj %s (the table's %s is not there)" % (mm, os.path.basename(p.args[i])))
             p.args[i] = mm
+    # the table's drafter when its file is there (a download of before it: the model alone) and no other is given
+    if "--drafter" in p.args[:-1] and os.path.isdir(d):
+        i = p.args.index("--drafter")
+        if "--drafter" not in rest and not os.path.exists(p.args[i + 1]):
+            p.notes.append("no drafter: %s is not there (python -m reclank.setup --model %s --download)" % (
+                os.path.basename(p.args[i + 1]), model.id))
+        if "--drafter" in rest or not os.path.exists(p.args[i + 1]):
+            del p.args[i:i + 2]
     missing = [d] if not os.path.isdir(d) else _missing_files(p.args)
     if missing:
         for x in missing:
