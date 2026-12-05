@@ -17,7 +17,7 @@ __global__ void k_qsa_copy(const gp_rec *r, const int64_t *e)
     int d = DI(11);
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < (int64_t)DI(9) * d) {
-        DP(__half, 2)[di(r, e, 8) * d + i] = __float2half_rn(DP(const float, 1)[i]);
+        DP(float, 2)[di(r, e, 8) * d + i] = DP(const float, 1)[i];
     }
 }
 
@@ -32,11 +32,11 @@ __global__ void k_qsa_blocks(const gp_rec *r, const int64_t *e)
     if (b >= n / ratio) {
         return;
     }
-    const __half *idxk = DP(const __half, 2);
+    const float *idxk = DP(const float, 2);
     for (int i = threadIdx.x; i < d; i += blockDim.x) {
         float sum = 0.f;
         for (int q = 0; q < ratio; ++q) {
-            sum += __half2float(idxk[(size_t)(b * ratio + q) * d + i]);
+            sum += idxk[(size_t)(b * ratio + q) * d + i];
         }
         x[i] = sum / (float)ratio;
     }
@@ -56,7 +56,7 @@ __global__ void k_qsa_blocks(const gp_rec *r, const int64_t *e)
     __syncthreads();
     qsa_norm_rope_block(x, DP(const float, 5), d, df(r, e, 16), rot, c, sn);
     for (int i = threadIdx.x; i < d; i += blockDim.x) {
-        DP(__half, 3)[(size_t)b * d + i] = __float2half_rn(x[i]);
+        DP(float, 3)[(size_t)b * d + i] = x[i];
     }
 }
 
@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(128) k_qsa_qprep(const gp_rec *r, const int64_
 __global__ void __launch_bounds__(128) k_qsa_score_tc(const gp_rec *r, const int64_t *e, int j0, int rows)
 {
     PDL_START();
-    __shared__ __align__(16) __half kt[QS_KEYS][QS_LD];
+    __shared__ __align__(16) __half kt[QS_KEYS][QS_LD], kl[QS_KEYS][QS_LD];
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, c = lane % 4;
     const int heads = 4, d = 128;
     int ratio = DI(12);
@@ -121,7 +121,7 @@ __global__ void __launch_bounds__(128) k_qsa_score_tc(const gp_rec *r, const int
             al[kk][3] = vc ? *(const uint32_t *)(pc + heads * d + o + 8) : 0u;
         }
     }
-    const __half *blk = DP(const __half, 3);
+    const float *blk = DP(const float, 3);
     uint64_t *keys = (uint64_t *)(DP(uint8_t, 20) + QSA_QBUF);
     float scale = 1.f / sqrtf((float)d);
     int qa = q0 + g / 4, qc = q0 + (g + 8) / 4;
@@ -132,8 +132,19 @@ __global__ void __launch_bounds__(128) k_qsa_score_tc(const gp_rec *r, const int
         for (int i = threadIdx.x; i < QS_KEYS * 16; i += blockDim.x) {
             int kr = i / 16, kc = (i % 16) * 8;
             int64_t b = b0 + kr;
-            *(uint4 *)&kt[kr][kc] = b < nbb ? *(const uint4 *)(blk + (size_t)b * d + kc)
-                                            : make_uint4(0u, 0u, 0u, 0u);
+            __align__(16) float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if (b < nbb) {
+                *(float4 *)v = *(const float4 *)(blk + (size_t)b * d + kc);
+                *(float4 *)(v + 4) = *(const float4 *)(blk + (size_t)b * d + kc + 4);
+            }
+            __align__(16) __half h8[8], l8[8];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                h8[u] = __float2half_rn(v[u]);
+                l8[u] = __float2half_rn(v[u] - __half2float(h8[u]));
+            }
+            *(uint4 *)&kt[kr][kc] = *(const uint4 *)h8;
+            *(uint4 *)&kl[kr][kc] = *(const uint4 *)l8;
         }
         __syncthreads();
         #pragma unroll 2
@@ -141,11 +152,14 @@ __global__ void __launch_bounds__(128) k_qsa_score_tc(const gp_rec *r, const int
             float sc[4] = {0.f, 0.f, 0.f, 0.f};
             #pragma unroll
             for (int kk = 0; kk < 8; ++kk) {
-                uint32_t bb[2];
+                uint32_t bb[2], bl[2];
                 bb[0] = *(const uint32_t *)&kt[nt * 8 + g][kk * 16 + 2 * c];
                 bb[1] = *(const uint32_t *)&kt[nt * 8 + g][kk * 16 + 2 * c + 8];
+                bl[0] = *(const uint32_t *)&kl[nt * 8 + g][kk * 16 + 2 * c];
+                bl[1] = *(const uint32_t *)&kl[nt * 8 + g][kk * 16 + 2 * c + 8];
                 mma16816(sc, ah[kk], bb);
                 mma16816(sc, al[kk], bb);
+                mma16816(sc, ah[kk], bl);
             }
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
@@ -224,17 +238,17 @@ __global__ void __launch_bounds__(QSA_T) k_qsa_query(const gp_rec *r, const int6
             qsa_norm_rope_block(q + h * d, DP(const float, 4), d, df(r, e, 16), rot, cs, sn);
         }
     }
-    const __half *blk = DP(const __half, 3);
+    const float *blk = DP(const float, 3);
     float scale = 1.f / sqrtf((float)d);
     /* one warp for each block key: the lanes split the values */
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int64_t b = SCORED ? nb : warp; b < nb; b += QSA_T / 32) {
-        const __half *kb = blk + (size_t)b * d;
+        const float *kb = blk + (size_t)b * d;
         float score = 0.f;
         for (int h = 0; h < heads; ++h) {
             float dot = 0.f;
             for (int i = lane; i < d; i += 32) {
-                dot += q[h * d + i] * __half2float(kb[i]);
+                dot += q[h * d + i] * kb[i];
             }
             for (int o = 16; o > 0; o >>= 1) {
                 dot += __shfl_xor_sync(RC_FULL_MASK, dot, o);

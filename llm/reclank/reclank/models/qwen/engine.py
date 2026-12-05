@@ -37,6 +37,7 @@ from reclank.models.base import Engine
 from reclank.models.qwen.chat import (THINK_CLOSE, TOOLS, WRAP_ANSWER, WRAP_THINK, QwenTok, _escaped,
                                       _message, _plain, lfm_parse_output, qwen_parse_output,
                                       thinking_of)
+from reclank.models.qwen.encoding4 import EFFORT4
 
 FAMILY = "qwen"
 THOUGHT_OPEN = "<|channel>thought\n"     # the opener of the parser (models/gemma4/chat.py)
@@ -61,8 +62,20 @@ SLOW_CARD_SMS = 8
 def detect(meta):
     # (a checkpoint directory: the original Qwen3.8-Flash-Next, or an EXL3
     # directory of a dense model of the Qwen3.5 architecture, qwen3_5)
-    return meta.get("general.architecture") in ARCHS or meta.get("model_type") in ("qwen4_exp", "qwen3_5",
+    return meta.get("general.architecture") in ARCHS or meta.get("model_type") in ("qwen4_exp", "qwen4_moe", "qwen3_5",
                                                                                      "qwen3_5_moe")
+
+
+def qwen4_chat(meta):
+    """True for Qwen4 (its checkpoint, model_type qwen4_moe, or a GGUF file of
+    it, reclank.chat qwen4): its chat through its Python encoder (encoding4.py).
+    RECLANK_QWEN_CHAT=jinja keeps the template of tokenizer-compat/;
+    RECLANK_QWEN_CHAT=qwen4 takes the encoder for another file."""
+    from reclank import settings
+    force = settings.get("QWEN_CHAT", "")
+    if force:
+        return force == "qwen4"
+    return meta.get("model_type") == "qwen4_moe" or meta.get("reclank.chat") == "qwen4"
 
 
 class QwenEngine(Engine):
@@ -128,6 +141,8 @@ class QwenEngine(Engine):
     # ---- the prompt
 
     def think_level(self, req, default):
+        if self.tokenizer.encoder is not None:
+            return thinking_of(req, default, EFFORT4, "high")
         return thinking_of(req, default)
 
     def think_off(self):
@@ -145,6 +160,8 @@ class QwenEngine(Engine):
             TOOLS[f.get("name")] = (f.get("parameters") or {}).get("properties") or {}
         think = bool(thinking)
         msgs = [_message(m) for m in messages]
+        if self.tokenizer.encoder is not None:
+            return self._prompt_ids4(msgs, effort, tools, preserve, source)
         parts = [p for m in msgs if isinstance(m.get("content"), list) for p in m["content"]
                  if isinstance(p, dict) and p.get("type") in MEDIA_TYPES]
         for m in msgs:
@@ -174,6 +191,31 @@ class QwenEngine(Engine):
             text = pieces[0] + "".join(v + p for v, p in zip(videos, pieces[1:]))
         self.last_text = text
         out_ids, spans = MD.expand_qwen(self.tokenizer.encode(text), items)
+        out = PromptIds(out_ids)
+        out.spans = spans
+        self.last_media = [(sp.kind, sp.rows.shape[0], sp.key) for sp in spans]
+        return out
+
+    def _prompt_ids4(self, msgs, effort, tools, preserve, source):
+        """The prompt of Qwen4 from its Python encoder (encoding4.py): the data of
+        the messages and the tools tokenized as plain text, so no escape."""
+        enc = self.tokenizer.encoder
+        segs = enc.encode(msgs, tools, add_generation_prompt=True, reasoning_effort=effort or "off",
+                          preserve_thinking=preserve)
+        parts = [p for m in msgs if isinstance(m.get("content"), list) for p in m["content"]
+                 if isinstance(p, dict) and p.get("type") in MEDIA_TYPES]
+        if not parts:
+            self.last_text = enc.text(segs)
+            return enc.ids(segs)
+        items, videos = self._media_items(parts, source)
+        vs = [s for s in segs if s.tag.endswith("/video")]
+        if len(vs) != len(videos):
+            raise ValueError("the prompt has %d video placeholders for %d videos" % (len(vs), len(videos)))
+        for s, v in zip(vs, videos):
+            # the pad of a video becomes the times and one pad for each pair of frames
+            s.text = s.text.replace("<|video_pad|>", v)
+        self.last_text = enc.text(segs)
+        out_ids, spans = MD.expand_qwen(enc.ids(segs), items)
         out = PromptIds(out_ids)
         out.spans = spans
         self.last_media = [(sp.kind, sp.rows.shape[0], sp.key) for sp in spans]
@@ -838,7 +880,10 @@ def load(opts, meta, worker=None):
     # a checkpoint directory (the original Qwen3.8 in the weightkeeper): its
     # template and tokenizer inside it
     here = path if os.path.isdir(path) else os.path.dirname(path)
-    if os.path.isdir(path) and meta.get("model_type") == "qwen4_exp":
+    if os.path.isdir(os.path.join(here, "tokenizer-compat")) and not os.path.exists(
+            os.path.join(here, "tokenizer.json")):
+        here = os.path.join(here, "tokenizer-compat")     # Qwen4's checkpoint
+    if os.path.isdir(path) and meta.get("model_type") in ("qwen4_exp", "qwen4_moe"):
         arch = "qwen4exp"
     if os.path.isdir(path) and meta.get("model_type") == "qwen3_5":
         arch = "qwen35"         # an EXL3 directory (Qwen3.8-27B: QwenEXL3Program)
@@ -859,13 +904,17 @@ def load(opts, meta, worker=None):
         if data is not None:
             tpath = data
     tok = QwenTok(tpath, template, text)
+    if qwen4_chat(meta):
+        from reclank.models.qwen.encoding4 import Qwen4Encoder
+        tok.encoder = Qwen4Encoder(tok.t)
     if opts.mmproj and arch not in ("qwen35moe", "qwen4exp"):
         raise ValueError("--mmproj: %s has no image input" % arch)
     gpu = opts.backend != "cpu"
     if getattr(opts, "resident", False):
         raise SystemExit("--resident: the Gemma models only for now (the Qwen experts stay in "
                          "HotCache; --hot-gb sets their memory)")
-    ctx = opts.ctx or 98304
+    # Qwen4: 262144 by default (30.1 KB a token, 7.9 GB: docs/QWEN4_PLAN.md)
+    ctx = opts.ctx or (262144 if tok.encoder is not None else 98304)
     image_budget = opts.image_budget or 1024
     print("loading %s ..." % path, flush=True)
     t0 = time.time()
@@ -934,6 +983,11 @@ def load(opts, meta, worker=None):
         model, cache_cls = Qwen4CPU(path, experts=opts.experts), Qwen4Cache
         if gpu:
             from reclank.models.qwen.gpu38 import Qwen4GPU
+            from reclank.runtime import moe_parts
+            # the weightkeeper's experts whole on each node: a team of the cold experts on each node
+            if moe_parts.default_on(model.g):
+                print("the cold experts: a team on each NUMA node (RECLANK_GPU_PARTS=0 for one team)",
+                      flush=True)
             # (the hot experts leave room for the cache of each lane)
             dev = Qwen4GPU(model, hot_gb=opts.hot_gb, ctx=ctx * nl)
             if placeholder is not None:
@@ -1018,6 +1072,12 @@ def load(opts, meta, worker=None):
     think = {"auto": "medium", "on": "xhigh", "high": "xhigh"}.get(thinking, thinking)
     defaults = {"temperature": 0.7, "top_k": 20, "top_p": 0.8, "max_tokens": 4096,
                 "model_id": "qwen3.8-flash-next", "thinking": None if think == "off" else think}
+    if tok.encoder is not None:
+        # Qwen4 (README: the think mode 1.0, top_p 0.95, top_k 20); its levels xhigh, high
+        # (its default, and medium's), low
+        think = thinking = EFFORT4.get(thinking) or "off"
+        defaults.update(temperature=1.0, top_k=20, top_p=0.95, model_id="qwen4-35b-a3b",
+                        thinking=None if think == "off" else think)
     if arch == "lfm2moe":
         # the settings of the model card (generation_config.json); the
         # template always opens a think part

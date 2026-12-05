@@ -1048,6 +1048,19 @@ the embeddings (bfloat16), the indexer and the small tensors (float32).
   60 experts, 2000 n-gram rows compared); the weightkeeper loads such a file too (the
   tensors as they are, read in the order of the file: scripts/weightkeeper.py FILE.gguf).
 
+## Changes from the work on Qwen4-35B-A3B (QWEN4_PLAN.md)
+
+- The count of layers. The GGUF metadata of reclank (qwen38_orig.metadata: the
+  weightkeeper, convert_q8_gguf.py, weightkeeper.py --gguf) gives block_count
+  without the MTP layer. The loader subtracted nextn_predict_layers too, so
+  those files ran 47 of the 48 layers. QwenConfig.from_gguf now subtracts only
+  when blk.<block_count> is not the MTP layer. The files of llama.cpp do not
+  change.
+- The keys of the QSA indexer are float32 (they were float16). With float16
+  keys, about 4% of the queries of Qwen4-35B-A3B past 2048 positions took
+  another block at a near tie.
+- Both change the bits of the golden runs of this model.
+
 ## Risks
 
 - The page cache: if the working set does not fit, the rate falls by a

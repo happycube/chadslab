@@ -364,15 +364,26 @@ class QwenTokenizer:
                 continue
             if ESCAPE in part:
                 part = self.unescape(part)
-            if self._nfc and not part.isascii():
-                part = unicodedata.normalize("NFC", part)
-            for w in self._split(part):
-                ids = words.get(w)
-                if ids is None:
-                    ids = self._bpe(w.encode("utf-8").decode("latin-1").translate(tr))
-                    if len(words) < 500000:
-                        words[w] = ids
-                out += ids
+            out += self._plain(part, words, tr)
+        return out
+
+    def encode_plain(self, text):
+        """Return the token ids of text with no special tokens: the text of
+        a special token is its characters (the data of a chat: Qwen4's
+        encoder, encoding4.py)."""
+        return self._plain(text, self._words, self._bytes_tr)
+
+    def _plain(self, part, words, tr):
+        out = []
+        if self._nfc and not part.isascii():
+            part = unicodedata.normalize("NFC", part)
+        for w in self._split(part):
+            ids = words.get(w)
+            if ids is None:
+                ids = self._bpe(w.encode("utf-8").decode("latin-1").translate(tr))
+                if len(words) < 500000:
+                    words[w] = ids
+            out += ids
         return out
 
     def decode(self, ids, skip_special=False):

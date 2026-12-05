@@ -29,9 +29,10 @@ def reorder(a, dim, hk, rep, hd):
 
 def metadata(cfg, src):
     a = "qwen4exp."
+    name = os.path.basename(os.path.normpath(src.path))
     m = [("general.architecture", "qwen4exp"),
-         ("general.name", "Qwen3.8-Flash-Next NVFP4 (reclank)"),
-         ("general.source", "nvidia/Qwen3.8-Flash-Next-NVFP4"),
+         ("general.name", "%s (reclank)" % name),
+         ("general.source", name),
          (a + "block_count", cfg.num_hidden_layers),
          (a + "nextn_predict_layers", 1 if "blk.%d.nextn.eh_proj.weight" % cfg.num_hidden_layers
           in src.tensors else 0),
@@ -68,6 +69,8 @@ def metadata(cfg, src):
          (a + "attention.indexer.key_length", cfg.indexer_dim),
          (a + "attention.indexer.top_k", cfg.indexer_top_k),
          (a + "attention.compress_ratios", list(cfg.compress_ratios))]
+    if str(src.hf.get("model_type", "")).startswith("qwen4_moe"):
+        m.append(("reclank.chat", "qwen4"))     # Qwen4: its Python chat encoder (models/qwen/encoding4.py)
     return m
 
 

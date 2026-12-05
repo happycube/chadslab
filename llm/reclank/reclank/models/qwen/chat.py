@@ -52,6 +52,9 @@ class QwenTok:
         import jinja2
         self.t = QwenTokenizer(path)
         self.stop_ids = list(self.t.stop_ids)
+        # Qwen4: its Python encoder (encoding4.Qwen4Encoder) makes the ids of a chat in place of
+        # the template (engine.load)
+        self.encoder = None
         # bos_token of tokenizer_config.json beside the tokenizer (the LFM2
         # template starts with it; the Qwen templates do not use it)
         self.bos_token = path.get("bos_token", "") if isinstance(path, dict) else ""
@@ -118,24 +121,26 @@ EFFORT = {"none": None, "off": None, "disabled": None, "false": None,
           "enabled": "xhigh"}
 
 
-def thinking_of(req, default):
-    """The think level of a request (None: off), else default."""
+def thinking_of(req, default, table=EFFORT, on_level="xhigh"):
+    """The think level of a request (None: off), else default. table: the
+    levels of the request to those of the model (Qwen4: encoding4.EFFORT4);
+    on_level: the level of a switch that turns the think part on."""
     kw = req.get("chat_template_kwargs") or {}
     level = default
     for v in (kw.get("reasoning_effort"), (req.get("reasoning") or {}).get("effort")
               if isinstance(req.get("reasoning"), dict) else None, req.get("reasoning_effort")):
         if v is not None:
-            level = EFFORT.get(str(v).lower(), level)
+            level = table.get(str(v).lower(), level)
     for v in (kw.get("enable_thinking"), req.get("thinking")):
         if isinstance(v, dict):
             v = v.get("type")
         if v is None:
             continue
-        on = EFFORT.get(str(v).lower(), "xhigh") is not None
+        on = table.get(str(v).lower(), on_level) is not None
         if not on:
             level = None
         elif level is None:
-            level = "xhigh"
+            level = on_level
     return level
 
 

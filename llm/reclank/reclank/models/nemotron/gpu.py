@@ -29,6 +29,7 @@ from reclank.backends.cuda.gpumm import mem_info, pinned
 from reclank.backends.cuda.runtime import GPUProgram, Mirror, int8_tiles
 from reclank.formats import iq2
 from reclank.ir import program as P
+from reclank.runtime.threads import task_threads
 from reclank.models.nemotron.kq import (KQ_IQ2R, KQ_NV4, KQ_Q8_0, KQ_Q8_R, LM, Mat, NemotronKQCache,
                                         compile_nemotron_step, q8r_rows)
 from reclank.models.nemotron.model import BB
@@ -65,22 +66,6 @@ def cpu_threads():
     return max(1, int(os.environ.get("RECLANK_GPU_CPU_THREADS") or task_threads()))
 
 
-def task_threads():
-    """The team of the CPU's part of a run (RECLANK_GPU_CPU_THREADS, else): half the CPUs of the
-    process on a machine of two or more NUMA nodes (the 2-socket Xeon: 22 of 47 gave the CPU part
-    of a layer 0.38 ms, 44 0.56), else all but one. The CPUs of the process (its taskset, as OpenMP's
-    places have them), not of the calling thread: the runtime binds the main thread to one CPU."""
-    try:
-        from reclank.runtime.moe_parts import allowed
-        n = len(allowed())
-    except Exception:
-        n = len(os.sched_getaffinity(0))
-    try:
-        from reclank.runtime import numa
-        many = numa.enabled()
-    except Exception:
-        many = False
-    return max(1, n // 2 if many else n - 1)
 # the GPU memory the hot experts leave besides the dense part, the cache and the prompt programs
 # (NemotronGPU.prompt_bytes): the step's program, the graphs, the allocator's rounding of the cache
 # (74 MB), the runtime's own. A fixed 1 GB for all of it ran the RTX 3060 out of memory in its first

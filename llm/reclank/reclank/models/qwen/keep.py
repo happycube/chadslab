@@ -64,8 +64,13 @@ def row_bytes(t, cols):
     return tensor_bytes((cols, 1), t)
 
 
+# the original checkpoints of the architecture: Qwen3.8-Flash-Next (qwen4_exp) and
+# Qwen4-35B-A3B (qwen4_moe: the same tensors, a smaller model)
+ORIG_TYPES = ("qwen4_exp", "qwen4_moe")
+
+
 def detect(cfg):
-    return cfg.get("model_type") == "qwen4_exp"
+    return cfg.get("model_type") in ORIG_TYPES
 
 
 def convert(rows, t):
@@ -144,6 +149,11 @@ def layout(ckpt, nodes, share, o):
     order = []
     homes = {}
     counts = np.load(o.counts) if getattr(o, "counts", None) else None
+    # the experts whole on every node when they fit (--copies, copies_mode): the CPU part of each
+    # node reads its own copy; Qwen4-35B-A3B's 50 GB of BF12 experts on each of two nodes
+    ebytes = sum(tensor_bytes((int(d[0]), int(d[1]), int(d[2])), want["experts"])
+                 for n, (d, _t, _o) in src.tensors.items() if src._map[n][0] == "q8exps")
+    copies = copies_mode(o, ebytes, nodes)
 
     def at(p, n):
         off = used[p]
@@ -157,9 +167,12 @@ def layout(ckpt, nodes, share, o):
             cols, rows, ne = (int(x) for x in dims)
             rb = row_bytes(t, cols)
             i = int(gname.split(".")[1])
-            ids = homes.setdefault(i, _homes(i, ne, parts, counts))
             nb = rows * rb
-            ps = [[p, at(p, len(ids[p]) * nb), [int(e) for e in ids[p]]] for p in range(parts)]
+            if copies == "both":
+                ps = [[p, at(p, ne * nb), list(range(ne))] for p in range(parts)]
+            else:
+                ids = homes.setdefault(i, _homes(i, ne, parts, counts))
+                ps = [[p, at(p, len(ids[p]) * nb), [int(e) for e in ids[p]]] for p in range(parts)]
             tens[gname] = dict(dims=list(dims), type=t, place="experts", E=ne, rows=rows, rb=rb, nb=nb,
                                parts=ps, kind="experts")
         elif kind == "q8ple":
@@ -196,14 +209,16 @@ def layout(ckpt, nodes, share, o):
                            kind="ngram")
         order.append(gname)
     meta = [list(kv) for kv in metadata(cfg, src)]
-    meta[1][1] = "Qwen3.8-Flash-Next (reclank weightkeeper: dense %s, experts %s, n-gram %s)" % (
-        o.dense_type, o.experts_type, o.ngram_type)
-    meta[2][1] = "Qwen/Qwen3.8-Flash-Next (original bfloat16)"
+    name = os.path.basename(os.path.normpath(ckpt))
+    meta[1][1] = "%s (reclank weightkeeper: dense %s, experts %s, n-gram %s)" % (
+        name, o.dense_type, o.experts_type, o.ngram_type)
+    meta[2][1] = "%s (original bfloat16)" % name
     if want["experts"] == RQ8_0:
         from reclank.formats.gguf import rotation_meta
         meta += [list(kv) for kv in rotation_meta()]
     src.close()
-    return dict(layout=LAYOUT, model=MODEL, nodes=list(nodes), share=list(share), gu=[list(x) for x in gu],
+    return dict(layout=LAYOUT, model=MODEL, copies=copies, nodes=list(nodes), share=list(share),
+                gu=[list(x) for x in gu],
                 dn=[list(x) for x in dn], L=L, E=E, hidden=hidden, inner=inner, dense_part=dpart,
                 types=dict(dense=o.dense_type, experts=o.experts_type, ngram=o.ngram_type),
                 tensors=tens, order=order, meta=meta, part_bytes=list(used))
@@ -332,13 +347,13 @@ def fill(sh, index, segs, threads, log):
             hf, lo, hi, _t = s
             f, start, end = src.span(hf)
             per = (end - start) // d["E"]
+            # the places of each expert: one, or one on every node (--copies both)
             where = {}
             for p, off, ids in d["parts"]:
                 for slot, e in enumerate(ids):
-                    where[e] = (p, off + slot * d["nb"])
+                    where.setdefault(e, []).append((p, off + slot * d["nb"]))
             for e in range(d["E"]):
-                p, at_ = where[e]
-                items.append((f, start + e * per, start + (e + 1) * per, ("x", gname, e, lo, hi, p, at_)))
+                items.append((f, start + e * per, start + (e + 1) * per, ("x", gname, e, lo, hi, where[e])))
         else:
             g0 = 0
             for shard in src._ple_shards:
@@ -446,13 +461,14 @@ def _bulk(h, v, tens, put, rep):
     """One item of the bulk: the rows of an expert (gate or up of the fused
     gate_up, or down) or a chunk of n-gram rows, to the parts."""
     if h[0] == "x":
-        _x, gname, e, lo, hi, p, at_ = h
+        _x, gname, e, lo, hi, dests = h
         d = tens[gname]
         cols = int(d["dims"][0])
         data, r = convert(v.view(np.uint16).reshape(-1, cols)[lo:hi], d["type"])
         rep.add("experts", r, "%s[%d]" % (gname, e))
         assert data.nbytes == d["nb"], (gname, data.nbytes, d["nb"])
-        put(p, at_, data)
+        for p, at_ in dests:        # converted once, put on each node that holds it
+            put(p, at_, data)
         return
     _p, gname, g0, n, cols = h
     d = tens[gname]
@@ -680,6 +696,9 @@ def export_gguf(g, out, log=print):
     import shutil
     for f in ("tokenizer.json", "chat_template.jinja"):
         p = os.path.join(g.path, f)
+        if not os.path.exists(p):
+            # Qwen4: the tokenizer of transformers and the Jinja template in tokenizer-compat/
+            p = os.path.join(g.path, "tokenizer-compat", f)
         if os.path.exists(p):
             shutil.copy(p, os.path.join(os.path.dirname(os.path.abspath(out)), f))
     log("%s: %d tensors, %.1f GB in %.0f s" % (out, len(tensors), total / 1e9, time.time() - t0))

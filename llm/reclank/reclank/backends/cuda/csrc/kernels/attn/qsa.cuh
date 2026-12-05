@@ -4,7 +4,7 @@
  * GP_QSA_SELECT: iq, ik, idxk, blk, qn, kn, cos, sin, pos, t, heads, d,
  * ratio, budget, rot, theta, eps, sel, cnt, maxsel, scratch, nbmax, qpos,
  * sec (qpos: the M-RoPE positions of the rows, see qsa_rpos). idxk and blk
- * keep float16 values, as on the CPU. Three
+ * keep float32 values, as on the CPU. Three
  * kernels: the raw keys to idxk; the key of each block that is complete now;
  * the selection of each query (one block of QSA_T threads for each query;
  * scratch has nbmax 64-bit keys for each query of a launch: the queries go
@@ -86,11 +86,14 @@ __global__ void __launch_bounds__(128) k_qsa_qprep(const gp_rec *r, const int64_
  * the tiles of QS_KEYS block keys x, x + gridDim.x, ... up to the blocks of
  * its last query (the grid does not follow the position: the graph keeps
  * it). Warp w: queries 4 w .. 4 w + 3, their 4 heads the 16 rows of its m16
- * tile (row 4 query + head), the fragments of both planes in registers. For
+ * tile (row 4 query + head), the fragments of both planes in registers. The
+ * float32 block keys go to shared memory as two float16 planes too (hi, lo);
+ * a score is q_hi k_hi + q_lo k_hi + q_hi k_lo (three mma), about the float32
+ * dot (q_lo k_lo is below its rounding). For
  * each key: relu of each head, the sum of the heads (lanes 4 apart), times
  * 1 / sqrt(d); the key (score bits << 32 | block) of each query that sees
  * the block, as k_qsa_query writes it. */
-#define QS_KEYS 128
+#define QS_KEYS 64             /* two planes of 64 keys: 34.8 KB of shared memory */
 #define QS_LD 136
 #define QS_GX 16
 __global__ void __launch_bounds__(128) k_qsa_score_tc(const gp_rec *r, const int64_t *e, int j0, int rows);

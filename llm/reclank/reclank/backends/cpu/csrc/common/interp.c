@@ -382,8 +382,8 @@ static void gp_step(const gp_rec *r, int64_t *e)
     case GP_QSA_SELECT:
         /* iq, ik, idxk, blk, qn, kn, cos, sin, pos, t, heads, d, ratio, budget, rot, theta,
          * eps, sel, cnt, maxsel, scratch, nbmax, qpos (or 0), sec */
-        qsa_select_body(GP_P(const float, 0), GP_P(const float, 1), GP_P(uint16_t, 2),
-                        GP_P(uint16_t, 3),
+        qsa_select_body(GP_P(const float, 0), GP_P(const float, 1), GP_P(float, 2),
+                        GP_P(float, 3),
                         GP_P(const float, 4), GP_P(const float, 5), GP_P(const float, 6),
                         GP_P(const float, 7), gp_i(r, e, 8), GP_I(9), GP_I(10), GP_I(11), GP_I(12),
                         GP_I(13), GP_I(14), gp_f(r, e, 15), gp_f(r, e, 16), GP_P(int32_t, 17),

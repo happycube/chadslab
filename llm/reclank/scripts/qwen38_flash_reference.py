@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""The reference of Qwen3.8-Flash-Next (qwen4_exp) on the CPU, from the original bfloat16 checkpoint.
+"""The reference of Qwen3.8-Flash-Next (qwen4_exp) and Qwen4-35B-A3B (qwen4_moe: transformers 5.27 or
+later) on the CPU, from the original bfloat16 checkpoint.
 
-The transformers code (models/qwen4_exp, Qwen4ExpForCausalLM: the text model alone, no vision tower,
-no MTP layer) runs as it is, in float32 on the CPU, one prompt at a time with its cache. The weights
+The transformers code (models/qwen4_exp or models/qwen4_moe, by the model_type of the checkpoint;
+...ForCausalLM: the text model alone, no vision tower, no MTP layer) runs as it is, in float32 on the CPU, one prompt at a time with its cache. The weights
 come from the shards (model.language_model.* -> model.*):
 
 - every weight but the routed experts and the n-gram table once at the start (float32, about 20 GB);
@@ -196,16 +197,23 @@ def build(model_dir, sh, expert_cache_gb, layers=None):
     import torch
     from torch import nn
     from transformers import AutoConfig
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM, Qwen4ExpTextRotaryEmbedding
 
     cfg = AutoConfig.from_pretrained(model_dir).text_config
+    if cfg.model_type.startswith("qwen4_moe"):
+        # Qwen4-35B-A3B (models/qwen4_moe, transformers 5.27): the attention through the top-k
+        # indices of the compressed groups (select_compression_indices), the rest as qwen4_exp
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+            Qwen4MoeForCausalLM as ForCausalLM, Qwen4MoeTextRotaryEmbedding as TextRotaryEmbedding)
+    else:
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+            Qwen4ExpForCausalLM as ForCausalLM, Qwen4ExpTextRotaryEmbedding as TextRotaryEmbedding)
     cfg.dtype = torch.float32
     if layers:
         # (a test of the script) the first layers only
         cfg.num_hidden_layers = layers
         cfg.layer_types = cfg.layer_types[:layers]
     with torch.device("meta"):
-        model = Qwen4ExpForCausalLM._from_config(cfg, dtype=torch.float32)
+        model = ForCausalLM._from_config(cfg, dtype=torch.float32)
     model.eval()
     t0 = time.time()
     lm = model.model
@@ -241,7 +249,7 @@ def build(model_dir, sh, expert_cache_gb, layers=None):
         e._parameters["down_proj"] = nn.Parameter(ex.dn, requires_grad=False)
         e.register_forward_pre_hook(lambda mod, args, i=i: ex.need(i, args[1].unique().tolist()))
     # the buffers made at init on meta: make them again on the CPU
-    lm.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=cfg)
+    lm.rotary_emb = TextRotaryEmbedding(config=cfg)
     still = [n for n, b in model.named_buffers() if b.is_meta] + [n for n, p in model.named_parameters() if p.is_meta]
     assert not still, still[:5]
     return model, ex, tables

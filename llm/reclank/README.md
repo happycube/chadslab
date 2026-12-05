@@ -172,6 +172,7 @@ server" and "Weightkeeper".
 | Gemma 4 E4B and E2B | Small dense models with Per-Layer Embeddings (also Nemotron 3.5 Bolt E4B, its bf16 folder) | `reclank/models/gemma4/e4b.py` |
 | Qwen3.6-35B-A3B | MoE, 256 experts, DeltaNet plus full attention (GGUF, or NVIDIA's NVFP4 from the weightkeeper) | `reclank/models/qwen/` |
 | Qwen3.8-Flash-Next | MoE, 125B, 512 experts, NVFP4, MTP drafter | `reclank/models/qwen/` |
+| Qwen4-35B-A3B | Qwen3.8-Flash-Next's architecture at 35B, 256 experts; its bfloat16 checkpoint in BF12 from the weightkeeper; its Python chat encoder (`docs/QWEN4_PLAN.md`) | `reclank/models/qwen/` |
 | Qwen3.8-27B | Dense, byteshape's IQ4_XS GGUF, DFlash 2 drafter (`scripts/serve_qwen27.sh`) | `reclank/models/qwen/` |
 | DeepSeek V4.1 Flash | MoE, 510 GB checkpoint, MXFP4 experts, engram tables, DSpark drafter | `reclank/models/deepseek41/` |
 | LFM2.5-24B-A2B | MoE, 64 experts, short convolutions plus attention | `reclank/models/qwen/` |
@@ -455,6 +456,7 @@ lists them. The important ones:
 | `RECLANK_GPU_DEVICE` | 0 | The CUDA device, as nvidia-smi lists it. |
 | `RECLANK_EXPERT_GPUS` | off | A second GPU that holds more experts. See `docs/TWO_GPU.md`. |
 | `RECLANK_QWEN_CPU_DECODE` | auto | Qwen3.6: 1 decodes on the CPU (the prompts on the GPU), 0 on the GPU. Auto: the CPU on a card of fewer than 8 SMs. |
+| `RECLANK_QWEN_CHAT` | auto | Qwen4: jinja makes the prompt with the template of tokenizer-compat/ in place of the model's Python encoder; qwen4 uses the encoder for another file. |
 | `RECLANK_GPU_ARCH` | from nvidia-smi | The CUDA architecture, for example sm_120a. |
 | `RECLANK_CPU` | auto | The C tier: scalar, avx2, avx2_vnni, avx512, avx512_vnni. |
 | `RECLANK_KERNEL` | auto | The NumPy path runner: c, numba, or numpy. |

@@ -8,8 +8,9 @@
  * QSA_SELECT keeps the raw key of the indexer of each token (idxk, one row
  * of d values for each position) and the key of each complete block of
  * `ratio` tokens (blk: the mean of the raw keys of the block, the norm, and
- * RoPE at its first position). Both keep float16 values (the scores only
- * rank the blocks); the sums use float32. A block key is made one time, when its block
+ * RoPE at its first position). Both keep float32 values, as transformers: with
+ * float16 values about 4% of the queries of Qwen4-35B-A3B past 2048 positions
+ * took another block at a near tie (docs/QWEN4_PLAN.md). A block key is made one time, when its block
  * is complete. For each query, if more than budget blocks are complete, the
  * query scores each block with the sum over the heads of relu(q . k) /
  * sqrt(d), keeps the best budget blocks (of equal scores, the most recent),
@@ -20,30 +21,6 @@
  * the positions of sel, or on all the positions before it. A step and each
  * query of a group use the same code, so a group gives the bits of steps.
  */
-
-/* float16 (round to nearest even) and back: the keys of the indexer */
-static inline uint16_t qsa_h(float x)
-{
-#if GEMMA_X86 || !defined(__aarch64__)
-    return (uint16_t)_cvtss_sh(x, 0);
-#else
-    __fp16 h = (__fp16)x;
-    uint16_t u;
-    memcpy(&u, &h, 2);
-    return u;
-#endif
-}
-
-static inline float qsa_f(uint16_t u)
-{
-#if GEMMA_X86 || !defined(__aarch64__)
-    return _cvtsh_ss(u);
-#else
-    __fp16 h;
-    memcpy(&h, &u, 2);
-    return (float)h;
-#endif
-}
 
 /* RMS norm of d values times w, then RoPE on the first rot values (the two
  * halves of rot), with the angles of position p. */
@@ -116,7 +93,7 @@ static inline int64_t qsa_rpos(const int32_t *qpos, int sec, int64_t p, int i)
 /* QSA_SELECT: iq, ik, idxk, blk, qn, kn, cos, sin, pos, t, heads, d, ratio,
  * budget, rot, theta, eps, sel, cnt, maxsel, scratch (for each thread:
  * (max blocks) * 3 words), nbmax, qpos (or 0), sec. */
-static void qsa_select_body(const float *iq, const float *ik, uint16_t *idxk, uint16_t *blk,
+static void qsa_select_body(const float *iq, const float *ik, float *idxk, float *blk,
                             const float *qn, const float *kn, const float *qcos,
                             const float *qsin, int64_t pos, int t, int heads, int d, int ratio,
                             int budget, int rot, float theta, float eps, int32_t *sel,
@@ -127,7 +104,7 @@ static void qsa_select_body(const float *iq, const float *ik, uint16_t *idxk, ui
     #pragma omp for schedule(static)
     for (int j = 0; j < t; ++j) {
         for (int i = 0; i < d; ++i) {
-            idxk[(size_t)(pos + j) * d + i] = qsa_h(ik[(size_t)j * d + i]);
+            idxk[(size_t)(pos + j) * d + i] = ik[(size_t)j * d + i];
         }
     }
     /* the keys of the blocks that are complete now */
@@ -137,7 +114,7 @@ static void qsa_select_body(const float *iq, const float *ik, uint16_t *idxk, ui
         for (int i = 0; i < d; ++i) {
             float sum = 0.f;
             for (int r = 0; r < ratio; ++r) {
-                sum += qsa_f(idxk[(size_t)(b * ratio + r) * d + i]);
+                sum += idxk[(size_t)(b * ratio + r) * d + i];
             }
             o[i] = sum / (float)ratio;
         }
@@ -150,7 +127,7 @@ static void qsa_select_body(const float *iq, const float *ik, uint16_t *idxk, ui
         }
         qsa_norm_rope(o, kn, d, eps, rot, c, s);
         for (int i = 0; i < d; ++i) {
-            blk[(size_t)b * d + i] = qsa_h(o[i]);
+            blk[(size_t)b * d + i] = o[i];
         }
     }
     #pragma omp for schedule(dynamic, 1)
@@ -171,10 +148,7 @@ static void qsa_select_body(const float *iq, const float *ik, uint16_t *idxk, ui
         }
         float scale = 1.f / sqrtf((float)d);
         for (int64_t b = 0; b < nb; ++b) {
-            float kb[256];
-            for (int i = 0; i < d; ++i) {
-                kb[i] = qsa_f(blk[(size_t)b * d + i]);
-            }
+            const float *kb = blk + (size_t)b * d;
             float score = 0.f;
             for (int h = 0; h < heads; ++h) {
                 float dot = 0.f;

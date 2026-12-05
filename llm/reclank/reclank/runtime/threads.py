@@ -45,6 +45,25 @@ def team_threads():
     return len(cops.place_cpus()) or len(_os.sched_getaffinity(0))
 
 
+def task_threads():
+    """The team of the CPU's part of a GPU run (the cold experts of a step): half the CPUs of the
+    process on a machine of two or more NUMA nodes (the 2-socket Xeon: 22 of 47 gave the CPU part
+    of a Nemotron layer 0.38 ms, 44 0.56), else all but one. The CPUs of the process (its taskset, as
+    OpenMP's places have them), not of the calling thread: the runtime binds the main thread to one
+    CPU."""
+    try:
+        from reclank.runtime.moe_parts import allowed
+        n = len(allowed())
+    except Exception:
+        n = len(_os.sched_getaffinity(0))
+    try:
+        from reclank.runtime import numa
+        many = numa.enabled()
+    except Exception:
+        many = False
+    return max(1, n // 2 if many else n - 1)
+
+
 def _no_numa_balancing():
     """numa.no_numa_balancing before NumPy and OpenMP make their threads (a
     thread takes the memory policy of the thread that makes it)."""

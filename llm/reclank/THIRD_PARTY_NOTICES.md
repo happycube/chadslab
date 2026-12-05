@@ -146,6 +146,19 @@ are not code notices: they are the models' own (reclank/setup/catalog.py lists t
   - `reclank/backends/cuda/csrc/kernels/dsv41/step.cu`: inference/kernel.py (the quantizers)
   - `scripts/dsv41_ref/kernel.py`: inference/kernel.py
 
+## Qwen4 checkpoint code
+
+- Source: https://huggingface.co/Qwen/Qwen4-35B-A3B (encoding_qwen4.py, tokenization_qwen4.py)
+- License: Apache License 2.0
+- Copyright:
+
+  - Copyright 2026 Alibaba Cloud
+
+- reclank files derived from it:
+
+  - `reclank/models/qwen/encoding4.py`: encoding_qwen4.py (Qwen4ChatEncoder; not the labels of training)
+  - `scripts/check_qwen4_chat.py`: tokenization_qwen4.py (the split pattern, the reserved special tokens)
+
 ## NVIDIA Nemotron 3.5 checkpoint code
 
 - Source: https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB, https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4

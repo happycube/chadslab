@@ -135,8 +135,14 @@ class QwenConfig:
             return m.get("%s.%s" % (a, name), default)
 
         cfg = cls.__new__(cls)
-        # (llama.cpp's files count the MTP layers in block_count: nextn_predict_layers of them, blk.<n>.nextn)
-        n = int(k("block_count")) - int(k("nextn_predict_layers", 0))
+        # (llama.cpp's files count the MTP layers in block_count: nextn_predict_layers of them, blk.<n>.nextn).
+        # reclank's own metadata (qwen38_orig.metadata: the weightkeeper, convert_q8_gguf.py) wrote
+        # block_count without them: then blk.<block_count> is the MTP layer, and every layer below it
+        # runs (Qwen4-35B-A3B ran 39 of its 40 layers by the subtraction: broken tool calls)
+        n = int(k("block_count"))
+        tensors = getattr(g, "tensors", {})
+        if "blk.%d.nextn.eh_proj.weight" % n not in tensors:
+            n -= int(k("nextn_predict_layers", 0))
         every = int(k("full_attention_interval", 4))
         cfg.raw = {}
         cfg.hidden_size = int(k("embedding_length"))

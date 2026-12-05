@@ -51,6 +51,21 @@ def wanted():
     return os.environ.get("RECLANK_GPU_PARTS", "0") == "1"
 
 
+def default_on(g):
+    """Turn the parts on (RECLANK_GPU_PARTS=1) when the variable is not set and the weightkeeper
+    holds every expert whole on each of two nodes (--copies both): a team for each node, each
+    reading the copy of its node. Qwen4-35B-A3B, 600 tokens of decode: one team of 22 threads
+    over both nodes 58.2 tok/s, the parts 65.5. Call it before the CUDA library loads
+    (its helper threads take their CPUs then, runtime._place_threads). Return wanted()."""
+    if "RECLANK_GPU_PARTS" in os.environ:
+        return wanted()
+    from reclank.backends.cuda import runtime
+    if (getattr(g, "kept", False) and g.index.get("copies") == "both" and len(nodes()) == 2
+            and runtime._lib is None):
+        os.environ["RECLANK_GPU_PARTS"] = "1"
+    return wanted()
+
+
 def nodes():
     """The NUMA nodes with CPUs, in order."""
     return sorted(set(numa.node_of_cpu().values()))

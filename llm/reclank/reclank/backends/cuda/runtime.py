@@ -214,11 +214,16 @@ def lib():
         # gemma_run_task: a team of RECLANK_GPU_CPU_THREADS bound spread;
         # by default half the cores on a machine of two or more NUMA nodes
         # (the 2-socket Xeon: Qwen3.8 26.0 tok/s, all 48 cores 21.3), else
-        # OMP_NUM_THREADS
+        # OMP_NUM_THREADS. A GPU server has OMP_NUM_THREADS=1 (start.sh, the
+        # gateway): its team comes from the CPUs of the process (task_threads).
+        # A team of 1 ran the cold experts of Qwen4-35B-A3B on the runner's
+        # thread: 20-24 tok/s; 22 threads 58 tok/s.
         n = os.environ.get("RECLANK_GPU_CPU_THREADS")
         if n is None:
             from reclank.runtime import numa
-            n = int(os.environ.get("OMP_NUM_THREADS", "0") or 0) // 2 if numa.enabled() else 0
+            from reclank.runtime.threads import task_threads
+            omp = int(os.environ.get("OMP_NUM_THREADS", "0") or 0)
+            n = task_threads() if omp <= 1 else omp // 2 if numa.enabled() else 0
         cops._lib.rc_set_task_threads(ctypes.c_int(int(n)))
         L.rc_gpu_set_cpu_runner(ctypes.cast(cops._lib.rc_run_task, ctypes.c_void_p))
         if hasattr(cops._lib, "rc_er_after"):

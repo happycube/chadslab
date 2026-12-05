@@ -301,13 +301,19 @@ def main():
           % (len(tensors), total / 1e9, args.experts.upper(), args.dense, args.out), flush=True)
 
     meta = dict(metadata(cfg, src))
-    meta["general.name"] = "Qwen3.8-Flash-Next %s (reclank)" % (
+    # Qwen4 (qwen4_moe): the name of its checkpoint folder, as the metadata of
+    # the weightkeeper writes it; Qwen3.8-Flash-Next otherwise
+    qwen4 = str(src.hf.get("model_type", "")).startswith("qwen4_moe")
+    model_name = os.path.basename(os.path.normpath(src.path)) if qwen4 else "Qwen3.8-Flash-Next"
+    meta["general.name"] = "%s %s (reclank)" % (
+        model_name,
         "experts RQ6_K/RQ8_0 (%s)" % os.path.basename(args.map) if args.experts == "mix"
         else "RQ8_0" if src.rot else "Q8_0")
     if args.experts_only:
         meta["general.name"] += ", the routed experts only"
         meta["reclank.experts_only"] = True
-    meta["general.source"] = "Qwen/Qwen3.8-Flash-Next (original bfloat16)"
+    meta["general.source"] = (model_name if qwen4
+                              else "Qwen/Qwen3.8-Flash-Next (original bfloat16)")
     if args.dense == "bf12":
         meta["general.name"] += ", dense BF12"
         meta["reclank.bf12.kept_bf16"] = ",".join(kept)

@@ -109,6 +109,11 @@ def config_from_gguf(g):
     # The gate of the norm of the DeltaNet is sigmoid (output_gate_type; llama.cpp
     # qwen4exp.cpp), not the silu of Qwen3.5.
     cfg.lin_gate = "sigmoid"
+    # Qwen4-35B-A3B: an int16 cache unless RECLANK_QWEN_KV says otherwise. Its int8 values gave KL
+    # 0.064 to the float32 reference over the first 2048 rows of a document (top-1 91.5%), int16
+    # 0.001 (99.5%): QWEN4_PLAN.md. With the float32 keys of the indexer, 30.1 KB a token in place of 17.7.
+    if m.get("reclank.chat") == "qwen4" and not os.environ.get("RECLANK_QWEN_KV"):
+        cfg.kv_form = "int16"
     return cfg
 
 
@@ -130,11 +135,12 @@ class Qwen4Cache(QwenCache):
         self.ple_conv = {i: np.zeros(((cfg.ple_conv_kernel - 1) * cfg.ple_ngram, hc_dim),
                                      np.float32) for i in cfg.ple_layers}
         # The raw keys of the indexer of each QSA layer (one for each position),
-        # and the key of each complete block (the C program keeps it). float16:
-        # the scores only rank the blocks.
-        self.idx_k = {i: np.zeros((max_len, cfg.indexer_dim), np.float16)
+        # and the key of each complete block (the C program keeps it). float32,
+        # as transformers: float16 keys moved about 4% of the selections of
+        # Qwen4-35B-A3B past 2048 positions to a near tie (QWEN4_PLAN.md).
+        self.idx_k = {i: np.zeros((max_len, cfg.indexer_dim), np.float32)
                       for i, t in enumerate(cfg.layer_types) if t == "full_attention"}
-        self.idx_blk = {i: np.zeros((max_len // 4 + 1, cfg.indexer_dim), np.float16)
+        self.idx_blk = {i: np.zeros((max_len // 4 + 1, cfg.indexer_dim), np.float32)
                         for i in self.idx_k}
         # The M-RoPE positions of the rows as (max_len, 3) int32 for the keys
         # of the blocks of QSA_SELECT (None: the row index); qpos_version
@@ -290,7 +296,9 @@ class Qwen4(QwenGGUF):
         cops_ = __import__("reclank.backends.cpu.cops", fromlist=["cops"])
         cops_.set_kv_e4m3(getattr(self.cfg, "kv_form", "") == "e4m3")
         from reclank.models.qwen.qwen35 import gguf_name
-        self.gname = gguf_name          # (QwenGGUF.W: the DeltaNet of qwen35 reads its matrices by it)
+        # (QwenGGUF.W: the DeltaNet of qwen35 reads its matrices by it); a GGUF name as it is, as M()
+        # takes it (the hyper connections' matrices of a BF12 checkpoint: QwenGPU.dense's F20 test)
+        self.gname = lambda name: name if name in self.g.tensors else gguf_name(name)
 
     def G(self, gname):
         """A dequantized tensor by its GGUF name, kept after the first use."""
@@ -425,12 +433,11 @@ class Qwen4(QwenGGUF):
         q = self._rot(rms_norm(q, self.G(p + "q_norm.weight"), cfg.rms_norm_eps),
                       cos[pos:n], sin[pos:n])
         nb_all = n // ratio
-        pooled = cache.idx_k[i][:nb_all * ratio].astype(np.float32).reshape(
+        pooled = cache.idx_k[i][:nb_all * ratio].reshape(
             nb_all, ratio, d).mean(axis=1)
         starts = np.arange(nb_all) * ratio
         kb = self._rot(rms_norm(pooled, self.G(p + "k_norm.weight"), cfg.rms_norm_eps),
                        cos[starts], sin[starts])
-        kb = kb.astype(np.float16).astype(np.float32)     # the block keys of the C program
         mask = np.arange(n)[None, :] <= (pos + np.arange(t))[:, None]
         self.qsa_scores = {}
         for j in range(t):

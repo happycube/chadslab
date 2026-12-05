@@ -31,11 +31,11 @@ def one(pos, t, out, reps):
     n = pos + t
     iq = rng.standard_normal((t, HEADS * D)).astype(np.float32)
     ik = rng.standard_normal((t, D)).astype(np.float32)
-    idxk = np.zeros((n + 64, D), np.float16)
-    idxk[:pos] = rng.standard_normal((pos, D)).astype(np.float16)
-    blk = np.zeros((n // RATIO + 64, D), np.float16)
+    idxk = np.zeros((n + 64, D), np.float32)
+    idxk[:pos] = rng.standard_normal((pos, D)).astype(np.float32)
+    blk = np.zeros((n // RATIO + 64, D), np.float32)
     # the keys of the blocks before the group (after their norm: about unit RMS)
-    blk[:pos // RATIO] = rng.standard_normal((pos // RATIO, D)).astype(np.float16)
+    blk[:pos // RATIO] = rng.standard_normal((pos // RATIO, D)).astype(np.float32)
     qn = (1.0 + 0.1 * rng.standard_normal(D)).astype(np.float32)
     kn = (1.0 + 0.1 * rng.standard_normal(D)).astype(np.float32)
     ang = (np.arange(pos, n)[:, None] / 10000.0 ** (np.arange(ROT // 2) * 2 / ROT)).astype(np.float32)
@@ -47,7 +47,7 @@ def one(pos, t, out, reps):
     rows = min(t, lib().rc_gpu_qsa_rows())
     scratch = np.zeros(lib().rc_gpu_qsa_extra() + rows * nbmax * 8 + 64, np.uint8)
     prog = P.Program()
-    prog.emit(P.QSA_SELECT, iq, ik, idxk.view(np.uint16), blk.view(np.uint16), qn, kn, cos, sin, pos, t,
+    prog.emit(P.QSA_SELECT, iq, ik, idxk, blk, qn, kn, cos, sin, pos, t,
               HEADS, D, RATIO, BUDGET, ROT, 1e7, 1e-6, sel, cnt, MAXSEL, scratch, nbmax, 0, 11 | 10 << 8)
     prog.names.update(sel=sel, cnt=cnt)
     prog = prog.finish()

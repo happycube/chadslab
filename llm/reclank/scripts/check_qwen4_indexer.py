@@ -15,9 +15,9 @@ keeps.
 The function relu gives many scores of 0. At the cut, torch.topk keeps an
 arbitrary subset of equal scores. A difference passes when the blocks that
 differ have the score of the last kept block. The keys of this runtime are
-float16, so a block with a score near the cut (within NEAR of it) can also
-change places with the last kept block; that passes too, and the script
-gives the count.
+float32 (as transformers), but its sums are in another order, so a block
+with a score near the cut (within NEAR of it) can also change places with
+the last kept block; that passes too, and the script gives the count.
 
 It needs torch and transformers (the venv of gemma4-12b-qat-pytorch):
 
