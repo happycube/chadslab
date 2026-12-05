@@ -921,7 +921,9 @@ def load(opts, meta, worker=None):
     dev = None
     mode = opts.mmproj_gpu or "auto"
     if mode == "auto":
-        mode = "keep" if arch == "qwen35moe" else "off"
+        # Qwen4: the encoder on the GPU, its 1.56 GB lent to the experts between images (an image
+        # of 768 tokens 0.6 s; 30 hot experts a layer in place of 38, decode 70 -> 65 tok/s)
+        mode = "keep" if arch == "qwen35moe" else "lend" if tok.encoder is not None else "off"
     embedder = None
     placeholder = None
     if opts.mmproj and mode == "lend" and gpu:

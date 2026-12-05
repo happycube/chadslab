@@ -189,6 +189,22 @@ tiktoken (tiktoken is necessary for the check only).
   18.4 and 23.6 tok/s. With the team of 22 threads, 1 draft is faster
   (above). The catalog now starts the GPU server with --mtp 1. The CPU
   server has no drafter (not measured).
+- Images. The checkpoint has the vision tower of Qwen3.6 (27 blocks of
+  1152, no deepstack). The catalog starts the server with --mmproj on the
+  checkpoint folder. QwenEmbedder reads model.visual.* there. The
+  mmproj-BF16.gguf of unsloth also loads (its deepstack list is a NumPy
+  array: fixed).
+- The image encoder of Qwen4 now runs on the GPU by default (--mmproj-gpu
+  lend). Its 1.56 GB goes to the experts between images.
+  - GPU (lend): an image of 768 tokens in 0.6 s. 30 hot experts a layer
+    (38 without the encoder). Decode 65.5 tok/s (70.2 without).
+  - CPU (--mmproj-gpu off): 6.6-7.5 s an image. The program of the encoder
+    now has its own team (team_threads). Before, it had 1 thread
+    (OMP_NUM_THREADS=1 beside the GPU): 83-94 s.
+  - 3 questions on 2 screenshots: the text of a dialog, the files in a
+    window, and the data of a web page. The answers are correct with each
+    encoder and with each weights file.
 - Open: the KL of the GPU on long prompts (find the source of the 1.5e-5).
-  Also open: images (--mmproj). The golden runs of Qwen3.8-Flash-Next must be
-  made again: the float32 keys and the count of layers change its bits.
+  The golden runs of Qwen3.8-Flash-Next must be made again: the float32 keys
+  and the count of layers change its bits. Open also: a KL check of the image
+  rows against the reference.

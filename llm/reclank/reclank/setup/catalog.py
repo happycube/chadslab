@@ -162,13 +162,16 @@ MODELS = [
           "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", 113.65, "Apache-2.0",
           gpu=Need(150, 22, "docs/QWEN4_PLAN.md (the weightkeeper holds the checkpoint in BF12: 70 GB on "
                    "each of two nodes, all the experts on each; on a 24 GB card the dense part, the int16 "
-                   "cache of 262144 tokens (7.9 GB) and 38 hot experts a layer)", est=True),
-          args="--model {d} --ctx 262144", gpu_args="--backend cuda --mtp 1",
+                   "cache of 262144 tokens (7.9 GB) and 30 hot experts a layer beside the image encoder, 38 without)",
+                   est=True),
+          args="--model {d} --ctx 262144 --mmproj {d}", gpu_args="--backend cuda --mtp 1",
           keeper=True,
           notes=["start the weightkeeper first: python scripts/weightkeeper.py {d} (BF12 by default)",
                  "the chat through the model's Python encoder (models/qwen/encoding4.py); "
                  "reasoning_effort xhigh, high (the default), low, off",
-                 "--mtp 1 on the GPU: 1 draft a step, 91% accepted, 70.9 tok/s (plain 64.8, 2 drafts 67.6 on a 3090)"]),
+                 "--mtp 1 on the GPU: 1 draft a step, 91% accepted, 70.9 tok/s (plain 64.8, 2 drafts 67.6 on a 3090)",
+                 "images: the vision tower of the checkpoint (--mmproj {d}), on the GPU between the experts "
+                 "(--mmproj-gpu lend: 0.6 s an image, decode about 65 tok/s)"]),
     Model("deepseek41", "DeepSeek V4.1 Flash", "chat",
           "deepseek-ai/DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1017", 510.31, "MIT",
           gpu=Need(300, 22, "docs/DEEPSEEK_V41_PLAN.md 4.1 (experts 288.8 GB in RAM; the 203 GB engram "

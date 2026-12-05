@@ -206,7 +206,8 @@ class QwenVision:
             raise ValueError("not a qwen3vl_merger mmproj (projector %r)" % kind)
         ds = m.get("clip.vision.is_deepstack_layers")
         # the layers after which a deepstack merger takes the rows (a checkpoint's names: v.ds.*)
-        self.ds_layers = [i for i, v in enumerate(ds or []) if int(v)]
+        # (a list, or a NumPy array from the GGUF reader: unsloth's Qwen4 mmproj)
+        self.ds_layers = [i for i, v in enumerate([] if ds is None else ds) if int(v)]
         if self.ds_layers and not W.has("v.ds.0.norm.weight"):
             raise ValueError("the mmproj has deepstack layers; this encoder has no deepstack input")
         self.width = int(m["clip.vision.embedding_length"])
@@ -384,7 +385,13 @@ class QwenVision:
             ("set", "y", ("enc_linear", self.mm2, "g")),
         ]
         c.compile(("seq", *forms))
-        return c.p.finish()
+        p = c.p.finish()
+        if not gpu:
+            # its own team (team_threads()): beside the GPU OMP_NUM_THREADS is 1, and Qwen4's
+            # encoder on one thread took 83-94 s for an image of 768 tokens
+            from reclank.runtime.threads import team_threads
+            p.threads = p.buf[3] = team_threads()
+        return p
 
     def _layers(self, patches, pe, pos):
         """The encoder in NumPy (the reference of the program)."""
