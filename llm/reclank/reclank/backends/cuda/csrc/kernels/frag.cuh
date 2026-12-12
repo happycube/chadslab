@@ -65,13 +65,13 @@ __device__ __forceinline__ void ldsm_x4_trans(uint32_t *d, const void *p)
  * bits negate the bytes (v ^ m) - m. */
 __device__ __forceinline__ uint32_t kt_e2m1x4(uint32_t q)
 {
-    uint32_t c = q & 0x0f0f0f0fu;
-    uint32_t i = c & 0x07070707u;
-    uint32_t t = i | (i >> 4);                       /* bytes 0, 2: 2 indices of 4 bits */
-    uint32_t sel = (t & 0xffu) | ((t >> 8) & 0xff00u);
-    uint32_t mag = __byte_perm(0x03020100u, 0x0c080604u, sel);
-    uint32_t m = ((c >> 3) & 0x01010101u) * 0xffu;
-    return __vsub4(mag ^ m, m);
+    const uint32_t i = q & 0x07070707u;
+    const uint32_t t = i | (i >> 4);                       /* bytes 0, 2: 2 indices of 4 bits */
+    const uint32_t sel = __byte_perm(t, 0u, 0x4420u);
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
+    const uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+    const uint32_t m = ((q >> 3) & 0x01010101u) * 0xffu;
+    return (pos & ~m) | (neg & m);
 }
 
 __device__ __forceinline__ void cp_async4(void *smem, const void *gmem)

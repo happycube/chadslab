@@ -507,15 +507,15 @@ static int ink_down_ok(const gp_rec *q)
     if (q->op != GP_KQ_LINEAR || (q->flags & (GP_F_SIDE | GP_F_JOIN))) {
         return 0;
     }
-    const int64_t cols = hlit(q, 7, &bad);
-    return hlit(q, 5, &bad) == KQ_BF12 && hlit(q, 8, &bad) == 1 && hlit(q, 6, &bad) <= 256 && cols > 4096 &&
+    const int64_t cols = hlit(q, 7, &bad), t = hlit(q, 8, &bad);
+    return hlit(q, 5, &bad) == KQ_BF12 && t >= 1 && t <= 4 && hlit(q, 6, &bad) <= 256 && cols > 4096 &&
            cols <= 512 * INK_DN_W && cols % 32 == 0 && !bad;
 }
 
 /* The batch of k_ink_down_n from r (Inkling's: gg_moe_rot bit 16; RECLANK_GPU_INK_DOWN=0 none): r and the records
- * after it of ink_down_ok with its columns, apart (bf12_batch's rule). Returns their count (0: none); *blocks and
- * *warps the launch's. */
-static int ink_down_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks, unsigned *warps)
+ * after it of ink_down_ok with its columns and tokens, apart (bf12_batch's rule). Returns their count (0: none);
+ * *blocks, *warps, *t_out the launch's. */
+static int ink_down_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks, unsigned *warps, int *t_out)
 {
     static int on = -1;
     if (on < 0) {
@@ -526,16 +526,17 @@ static int ink_down_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks, u
         return 0;
     }
     int bad = 0;
-    const int64_t cols = hlit(r, 7, &bad);
+    const int64_t cols = hlit(r, 7, &bad), t = hlit(r, 8, &bad);
     uintptr_t xs[GG_SKIP_MAX + 1], xe[GG_SKIP_MAX + 1], os[GG_SKIP_MAX + 1], oe[GG_SKIP_MAX + 1];
     int n = 0;
     int64_t nb = 0;
     for (const gp_rec *q = r; q < g->hcode + g->n_code && n <= GG_SKIP_MAX; ++q) {
-        if (!ink_down_ok(q) || hlit(q, 7, &bad) != cols || (q > r && (q->flags & GP_F_LAYER))) {
+        if (!ink_down_ok(q) || hlit(q, 7, &bad) != cols || hlit(q, 8, &bad) != t ||
+            (q > r && (q->flags & GP_F_LAYER))) {
             break;
         }
-        const uintptr_t x0 = (uintptr_t)hi(q, g->henv, 3), x1 = x0 + (uintptr_t)(cols * 4);
-        const uintptr_t o0 = (uintptr_t)hi(q, g->henv, 9), o1 = o0 + (uintptr_t)(hlit(q, 6, &bad) * 4);
+        const uintptr_t x0 = (uintptr_t)hi(q, g->henv, 3), x1 = x0 + (uintptr_t)(t * cols * 4);
+        const uintptr_t o0 = (uintptr_t)hi(q, g->henv, 9), o1 = o0 + (uintptr_t)(t * hlit(q, 6, &bad) * 4);
         int clash = 0;
         for (int k = 0; k < n; ++k) {
             clash |= (x0 < oe[k] && os[k] < x1) || (o0 < oe[k] && os[k] < o1) || (o0 < xe[k] && xs[k] < o1);
@@ -552,6 +553,7 @@ static int ink_down_batch(const gg_prog *g, const gp_rec *r, unsigned *blocks, u
     }
     *blocks = (unsigned)nb;
     *warps = (unsigned)cdiv(cols, 512);
+    *t_out = (int)t;
     return n;
 }
 
@@ -663,6 +665,73 @@ static int ink_mixn(const gg_prog *g, const gp_rec *r, int *m)
     }
     m[0] = na, m[1] = nn, m[2] = (int)t;
     return na + nn;
+}
+
+/* Match na pairs of BF12 [H, 64] forget+gain linears + na GP_INK_GATE_MIX + nn GP_RMS_NORM
+ * (Inkling's message gate epilogue: 12 records for attn, 4 for ffn). Returns total records matched. */
+static int ink_fgn_mixn(const gg_prog *g, const gp_rec *r, int *m)
+{
+    if (!ink_fgn_mixn_on() || g == NULL || r->op != GP_KQ_LINEAR) {
+        return 0;
+    }
+    int bad = 0;
+    const gp_rec *end = g->hcode + g->n_code, *q = r;
+    const int64_t fl = GP_F_SIDE | GP_F_JOIN | GP_F_LAYER_END;
+    if ((r->flags & fl) || hlit(r, 5, &bad) != KQ_BF12 || hlit(r, 7, &bad) != 64) {
+        return 0;
+    }
+    const int64_t H = hlit(r, 6, &bad), t = hlit(r, 8, &bad);
+    if (bad || t < 1 || t > ink_tmax() || t > INK_RN_MAXT || H <= 0 || H % 32 != 0 ||
+        (H + 63) / 64 > 128 || (H + 63) / 64 > gg_caps.sm_count * 2) {
+        return 0;
+    }
+    int na = 0;
+    int64_t fp[INK_AR_MAXQ], gp[INK_AR_MAXQ];
+    while (q + 1 < end && na < INK_AR_MAXQ &&
+           q[0].op == GP_KQ_LINEAR && q[1].op == GP_KQ_LINEAR &&
+           !(q[0].flags & fl) && !(q[1].flags & fl) &&
+           !(q > r && (q[0].flags & GP_F_LAYER)) && !(q[1].flags & GP_F_LAYER) &&
+           hlit(q, 5, &bad) == KQ_BF12 && hlit(q + 1, 5, &bad) == KQ_BF12 &&
+           hlit(q, 6, &bad) == H && hlit(q + 1, 6, &bad) == H &&
+           hlit(q, 7, &bad) == 64 && hlit(q + 1, 7, &bad) == 64 &&
+           hlit(q, 8, &bad) == t && hlit(q + 1, 8, &bad) == t &&
+           hi(q, g->henv, 3) == hi(q + 1, g->henv, 3)) {
+        fp[na] = hi(q, g->henv, 9);
+        gp[na] = hi(q + 1, g->henv, 9);
+        ++na;
+        q += 2;
+    }
+    if (bad || na == 0) {
+        return 0;
+    }
+    int64_t outs[INK_AR_MAXQ];
+    const int64_t M = t * H;
+    for (int a = 0; a < na; ++a) {
+        if (q >= end || q->op != GP_INK_GATE_MIX || (q->flags & (fl | GP_F_LAYER)) ||
+            hlit(q, 5, &bad) != M || hi(q, g->henv, 2) != fp[a] || hi(q, g->henv, 3) != gp[a]) {
+            return 0;
+        }
+        outs[a] = hi(q, g->henv, 4);
+        ++q;
+    }
+    int nn = 0;
+    while (q < end && q->op == GP_RMS_NORM && !(q->flags & (fl | GP_F_LAYER)) && nn < INK_AR_MAXQ &&
+           hlit(q, 3, &bad) == t && hlit(q, 4, &bad) == H) {
+        int hit = 0;
+        for (int a = 0; a < na; ++a) {
+            hit |= hi(q, g->henv, 0) == outs[a];
+        }
+        if (!hit) {
+            break;
+        }
+        ++nn;
+        ++q;
+    }
+    if (bad || nn == 0) {
+        return 0;
+    }
+    m[0] = na, m[1] = nn, m[2] = (int)H, m[3] = (int)t;
+    return 3 * na + nn;
 }
 
 static int ink_chain_apart(const gg_prog *g, const gp_rec *r, int n);
@@ -827,17 +896,21 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
             return 0;
         }
         unsigned db = 0, dw = 0;
-        if (int nd = ink_down_batch(g, r, &db, &dw)) {
-            /* a step's message-gate downs (few long BF12 rows) in one launch (k_ink_down_n) */
-            k_ink_down_n<<<db, 32 * dw, 0, s>>>(dr, denv, nd);
+        int dt = 1;
+        if (int nd = ink_down_batch(g, r, &db, &dw, &dt)) {
+            /* a step's or verify group's message-gate downs (few long BF12 rows) in one launch */
+            ink_down_nt_launch(dr, denv, nd, dt, db, dw, s);
             gg_skip = nd > 1 ? r + nd - 1 : NULL;
             return 0;
         }
+        if (int nf = ink_fgn_mixn(g, r, m)) {
+            ink_fgn_mixn_launch(dr, denv, m[0], m[1], m[2], m[3], s);
+            gg_skip = r + nf - 1;
+            return 0;
+        }
         if (int rt = r->op == GP_KQ_LINEAR ? ink_router_ok(g, r) : 0) {
-            /* a step's float32 router and its choices in one launch (k_ink_router; their kernels' bits), or a small
-             * group's (a row of blocks a token) */
-            k_ink_router<<<dim3((unsigned)cdiv(hlit(r, 6, &bad), KQ_RPB), (unsigned)rt), 32 * KQ_RPB, 0, s>>>(dr, denv,
-                                                                                                       dr + 1);
+            k_ink_router<<<dim3((unsigned)cdiv(hlit(r, 6, &bad), KQ_RPB), (unsigned)rt), 32 * KQ_RPB, 0, s>>>(
+                dr, denv, dr + 1);
             gg_skip = r + 1;
             return 0;
         }
@@ -4884,6 +4957,23 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
                 } else {
                     kt_quant(g, hx, (size_t)t * hidden);
                 }
+                static int mf = -1;
+                if (mf < 0) {
+                    const char *v = getenv("RECLANK_GPU_INK_MOEF");
+                    mf = v ? atoi(v) : 3;
+                }
+                const int fuse = (mf & 1) && ink && nx == 2 && !has_sh && !(gg_moe_rot & 1);
+                const int dsum = (mf & 2) && ink && nx == 2 && !has_sh && hi(r, g->henv, 10) != 0 &&
+                                 t <= INK_NVX_TMAX && hidden / 16 <= 2 * KQH_NVX_NB;
+                const size_t act_off = (size_t)t * hidden;
+                if (fuse && ink_nvx_fuse_on() && act_off + (size_t)pairs * inner <= g->kqx_n) {
+                    ink_nvx_fuse_launch(dr, denv, gg_moe_rot, dsum, tk, inner, hidden,
+                                        g->kqx, kt_lo(g), (float *)(g->kqx + g->kqx_n), act_off, s);
+                    if (hi(r, g->henv, 10) != 0 && !dsum) {
+                        k_kqh_sum<<<dim3((unsigned)cdiv(hidden, T), t), T, 0, s>>>(dr, denv);
+                    }
+                    break;
+                }
                 if (ink && nx == 2) {
                     k_ink_nvx<6, true><<<dim3((unsigned)(inner / 16), tk, 2), 32 * 6,
                                                 (size_t)(hidden / 32) * 132, s>>>(
@@ -4903,17 +4993,6 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
                     k_kqh_gu<<<dim3((unsigned)cdiv(inner, ROWS_PER_BLOCK), t, 2), W, 0, s>>>(dr, denv,
                                                                                          (int)tk);
                 }
-                /* (Inkling: the act and its int16 form in one kernel, k_ink_actq; the down products with the sum
-                 * of the pairs, dn 2 of k_ink_nvx: their kernels' bits) */
-                /* RECLANK_GPU_INK_MOEF: bit 1 k_ink_actq, bit 2 the sum in the down kernel (default both) */
-                static int mf = -1;
-                if (mf < 0) {
-                    const char *v = getenv("RECLANK_GPU_INK_MOEF");
-                    mf = v ? atoi(v) : 3;
-                }
-                const int fuse = (mf & 1) && ink && nx == 2 && !has_sh && !(gg_moe_rot & 1);
-                const int dsum = (mf & 2) && ink && nx == 2 && !has_sh && hi(r, g->henv, 10) != 0 &&
-                                 t <= INK_NVX_TMAX && hidden / 16 <= 2 * KQH_NVX_NB;
                 if (fuse) {
                     float *xs2 = (float *)(g->kqx + g->kqx_n);
                     k_ink_actq<<<(unsigned)cdiv((int64_t)pairs * inner / 32 * 8, 256), 256, 0, s>>>(
@@ -5063,6 +5142,15 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
         if ((gg_moe_rot & 16) && ink_nvx_on() && gt == KQ_MXF8 && dt == KQ_MXF8 && !has_sh && r->tag[22] == GP_T_NONE &&
             hidden % 32 == 0 && inner % 32 == 0 && !(gg_moe_rot & 1)) {
             /* Inkling's MXFP8 experts (k_ink_mxf8: 4 rows a warp, x in bfloat16 once): no shared expert */
+            const int dsum = hi(r, g->henv, 10) != 0 && t <= INK_NVX_TMAX && hidden % 16 == 0 &&
+                             hidden / 16 <= 2 * KQH_NVX_NB;
+            if (ink_mxf8_fuse_on()) {
+                ink_mxf8_fuse_launch(dr, denv, gg_moe_rot & ~4, dsum, tk, inner, hidden, s);
+                if (hi(r, g->henv, 10) != 0 && !dsum) {
+                    k_kqh_sum<<<dim3((unsigned)cdiv(hidden, T), t), T, 0, s>>>(dr, denv);
+                }
+                break;
+            }
             k_ink_mxf8<4><<<dim3((unsigned)cdiv(inner, 16), tk, 2), 128, (size_t)hidden * 4, s>>>(dr, denv, 0);
             k_kqh_act<<<pairs, T, 0, s>>>(dr, denv, gg_moe_rot & ~4);
             k_ink_mxf8<4><<<dim3((unsigned)cdiv(hidden, 16), tk, 1), 128, (size_t)inner * 4, s>>>(dr, denv, 1);

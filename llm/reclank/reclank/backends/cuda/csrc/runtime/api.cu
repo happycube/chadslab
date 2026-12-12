@@ -758,7 +758,13 @@ static void *gg_load(const int64_t *prog, int use_graph, gg_prog **made)
             /* the int8 x of the t tokens, then the int8 act of the pairs */
             size_t t = (size_t)r->v[16], P = t * (size_t)r->v[11] + t;
             n = t * (size_t)r->v[13];
-            n = P * (size_t)r->v[12] > n ? P * (size_t)r->v[12] : n;
+            size_t pn = P * (size_t)r->v[12];
+            if (r->v[14] == KQ_NVX && t <= INK_NVX_TMAX) {
+                /* keep x and act side-by-side in kqx for fused NVFP4 gu+actq */
+                n = n + pn;
+            } else {
+                n = pn > n ? pn : n;
+            }
         } else if (r->op == GP_MOE_GPU && (r->v[5] == 1 || (!gg_caps.tc && gg_caps.dp4a && moe_q40_mode() > 0))) {
             /* (KQ_Q4X experts, or int4 ones on dp4a: k_moe_gemm_q40_dp4a; with a window of the pairs,
              * operand 23, the int8 rows of h and then those of a window's act2) */

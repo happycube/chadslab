@@ -20,7 +20,7 @@ import numpy as np
 
 from reclank.backends.cuda.gpumm import Buffer, pinned
 from reclank.backends.cuda.runtime import _check, lib
-from reclank.ir import alloc
+from reclank.ir import alloc, program as P
 from reclank.models.inkling2.program import Inkling2Cache, compile_inkling2_step
 from reclank.models.qwen.gpu35 import QwenGPU
 from reclank.models.qwen.gpu38 import Qwen4GPU
@@ -37,7 +37,7 @@ class Inkling2Emit:
     pack_temps = alloc.PACK
 
     def __init__(self, dev, t, verify, fetch, mix=False):
-        self.dev, self.m, self.t, self.fetch, self.mix = dev, dev.model, t, fetch, mix
+        self.dev, self.m, self.t, self.verify, self.fetch, self.mix = dev, dev.model, t, verify, fetch, mix
         dev._lpool = None
 
     def __getattr__(self, name):
@@ -54,10 +54,12 @@ class Inkling2Emit:
         return self.dev.dense(gname)
 
     def moe(self, prog, i, x, idx, val, slog, out):
-        if self.fetch or (self.t > 1 and GROUP_MOE_SMALL):
+        if self.fetch or (self.dev.resident and self.t > 1 and GROUP_MOE_SMALL):
             self.dev._moe_group(prog, i, x, idx, val, slog, out)
             return
         assert not self.mix, "inkling2: no mixed groups (resident)"
+        if self.verify and self.t > 1 and not self.dev.resident:
+            prog.emit(P.COPY, idx, self.dev.sel_of(self.t)[i], idx.nbytes)
         self.dev._moe_split(prog, i, x, idx, val, slog, out)
 
 
@@ -73,6 +75,17 @@ class Inkling2GPU(Qwen4GPU):
         self.mcache = None
         self.model = model
         self.mtp_width = model.cfg.H
+        # On 2-socket NUMA hosts, default RECLANK_GPU_PARTS=1 before CUDA loads (so helper threads
+        # pin to the GPU's node) whenever non-resident mode is expected; full expert copies (~15.7 GB)
+        # then live on both NUMA nodes with zero cross-socket reads.
+        if "RECLANK_GPU_PARTS" not in os.environ:
+            from reclank.backends.cuda import runtime as _rt
+            from reclank.runtime import moe_parts, numa
+            eff_ctx = int(ctx or os.environ.get("RECLANK_GPU_CTX", "0") or 0)
+            want_nonres = (hot_gb is not None or bool(os.environ.get("RECLANK_GPU_HOT_GB"))
+                           or os.environ.get("RECLANK_GPU_RESIDENT") == "0" or eff_ctx > 131072)
+            if want_nonres and _rt._lib is None and numa.enabled() and len(moe_parts.nodes()) == 2:
+                os.environ["RECLANK_GPU_PARTS"] = "1"
         lib().rc_gpu_set_moe_rot(0)
         lib().rc_gpu_set_moe_clamp(0)
         lib().rc_gpu_set_moe_inkling(1)
@@ -116,22 +129,143 @@ class Inkling2GPU(Qwen4GPU):
     def _cache_types(self):
         return (Inkling2Cache,)
 
-    def _dense_bytes(self, bf16_as_q8=None):
-        """The bytes of the dense tensors on the GPU: all but the experts, the embeddings and the head."""
+    def _stage_per(self):
+        """Max per-expert bytes across all MoE layers (MXFP8 layers 20-23 need 8.2 MB vs NVFP4's 4.5 MB)."""
+        return [max(self._expert_nb(self.model.M("layers.%d.mlp.switch_mlp.%s" % (i, n))) for i in self.moe_layers)
+                for n in ("gate_proj", "up_proj", "down_proj")]
+
+    def _dense_fixed_bytes(self):
+        """Non-expert dense tensors on the GPU (excluding embeddings, head, and MXFP8 expert stores)."""
         from reclank.formats.gguf import tensor_bytes
         n = 0
         for name, (dims, t, _o) in self.model.g.tensors.items():
             if "_exps" in name or name in ("token_embd.weight", "output.weight"):
                 continue
             n += tensor_bytes(dims, t) if t in (0, 30) else self.model.g.raw(name)[0].nbytes
-        return n + self._own_store_bytes()
+        return n
+
+    def _dense_bytes(self, bf16_as_q8=None):
+        """The bytes of the dense tensors on the GPU: all but the experts, the embeddings and the head."""
+        return self._dense_fixed_bytes() + self._own_store_bytes()
+
+    def _plan_n_slots(self, model, hot_gb, per):
+        """Slot budget for Inkling 2 Mini: check full residency first (NVFP4 + MXFP8); if non-resident
+        (e.g. 512K ctx on 24 GB), size slots accurately across both NVFP4 (20 layers) and MXFP8 (4 layers)
+        plus 2 MXFP8-sized staging buffers instead of over-reserving all 512 MXFP8 experts."""
+        E = self.E
+        Lp = self._pool_layer_count(model)
+        Lown = len(self.moe_layers) - Lp
+        per_own = sum(self._stage_per()) if Lown > 0 else per
+        per_all = Lp * per + Lown * per_own
+        if hot_gb is not None:
+            return int(max(1, hot_gb * 1e9 // per_all))
+        head = self._gpu_bytes("output.weight")
+        prog_gb = float(os.environ.get("RECLANK_GPU_PROGRAM_GB", "2.0"))
+        fixed_room = self.free0 - self._dense_fixed_bytes() - head - prog_gb * 1e9 - self._kv_bytes(self.ctx)
+        if fixed_room >= E * per_all:
+            return E
+        # Non-resident: n slots across all 24 layers + 2 * (E - n) staging buffers sized for MXFP8.
+        return int(max(1, (fixed_room - 2 * E * per_own) // max(1, per_all - 2 * per_own)))
+
+    def _prefer_dual_numa(self):
+        return not self.resident
+
+    def _numa_copy_experts(self):
+        """Keep full copies of Inkling's experts (~15.7 GB) on both NUMA nodes when non-resident:
+        node `gnode` (the GPU's node) feeds local PCIe DMA and part 0, and `other` feeds part 1."""
+        self.numa_mats1 = {}
+        if self.resident or os.environ.get("RECLANK_GPU_NUMA_COPY", "auto") == "0":
+            return
+        if getattr(self, "zc_dev", None):
+            return
+        from reclank.backends.cpu import cops
+        from reclank.runtime import moe_parts, numa
+        if not numa.enabled():
+            return
+        nodes = sorted(set(numa.node_of_cpu().values()))
+        if len(nodes) != 2:
+            return
+        gnode = self._gpu_node()
+        other = nodes[1] if gnode == nodes[0] else nodes[0]
+        mats = [(i, name, self.model.M("layers.%d.mlp.switch_mlp.%s" % (i, name)))
+                for i in self.moe_layers for name in ("gate_proj", "up_proj", "down_proj")]
+        xbytes = sum(m.data.nbytes for _i, _n, m in mats)
+        if xbytes > 0.5 * min(numa.node_bytes(gnode), numa.node_bytes(other)):
+            return super()._numa_copy_experts()
+        import sys
+        import time
+        t0 = time.time()
+        copied = 0
+        for i, name, m in mats:
+            src = m.data.reshape(-1).view(np.uint8)
+            hn = moe_parts.home_node(src)
+            if hn == gnode:
+                a0 = src
+                a1 = numa.empty_on(src.nbytes, np.uint8, other, strict=True)
+                cops.kq_memcpy_par(a1, a0)
+                copied += src.nbytes
+            elif hn == other:
+                a1 = src
+                a0 = numa.empty_on(src.nbytes, np.uint8, gnode, strict=True)
+                cops.kq_memcpy_par(a0, a1)
+                copied += src.nbytes
+            else:
+                a0 = numa.empty_on(src.nbytes, np.uint8, gnode, strict=True)
+                a1 = numa.empty_on(src.nbytes, np.uint8, other, strict=True)
+                cops.kq_memcpy_par(a0, src)
+                cops.kq_memcpy_par(a1, a0)
+                copied += 2 * src.nbytes
+            m.data = a0
+            self.numa_mats1.setdefault(i, {})[name] = a1
+        if os.environ.get("RECLANK_QUIET") != "1":
+            dt = time.time() - t0
+            print("the experts on node %d and on node %d (full dual-node copy): %.1f GB copied in %.1f s (%.1f GB/s)" % (
+                gnode, other, copied / 1e9, dt, copied / 1e9 / max(dt, 1e-9)), file=sys.stderr)
+
+    def _register_experts(self):
+        """Page-lock Inkling's writable expert arrays for fast PCIe DMA when non-resident."""
+        if self.resident or os.environ.get("RECLANK_GPU_REGISTER", "1") == "0":
+            return
+        super()._register_experts()
+        if getattr(self, "_registered", None):
+            return
+        import sys
+        import time
+        t0 = time.time()
+        total = 0
+        self._registered = []
+        for i in self.moe_layers:
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                a = self.model.M("layers.%d.mlp.switch_mlp.%s" % (i, name)).data
+                if not lib().rc_gpu_host_register_rw(a.ctypes.data, a.nbytes):
+                    print("cudaHostRegister: %s" % lib().rc_gpu_last_error().decode(), file=sys.stderr)
+                    return
+                self._registered.append(a)
+                total += a.nbytes
+        if os.environ.get("RECLANK_QUIET") != "1":
+            print("the experts page-locked for the copies to the GPU: %.1f GB in %.1f s" % (
+                total / 1e9, time.time() - t0), file=sys.stderr)
 
     def _scratch_names(self):
         return ()
 
     def _compile(self, t, verify=False, fetch=False):
+        from reclank.ir import program as P
+        from reclank.models.inkling2.program import visits
         self._pool = {}
+        self._visits = visits(self.cfg)
+        self._visit_idx = 0
+        self._compiling_fetch = bool(fetch)
         prog = compile_inkling2_step(Inkling2Emit(self, t, verify, fetch), t, verify=verify)
+        if fetch and not self.resident:
+            # Prime the two staging buffers for visits 0 and 1 (v % 2 == layer % 2 for all 48 visits).
+            first = []
+            for v in range(min(2, len(self._visits))):
+                lay = self._visits[v][0]
+                ranges = self.tables[lay][3]
+                first.append((P.FETCH, [prog._enc(ranges), prog._enc(len(ranges)),
+                                        prog._enc(v), prog._enc(v % 2)]))
+            prog.recs[:0] = first
         prog = self._pack(prog)
         prog.sel_buf = self.sel_bufs.get(t)
         return prog
@@ -162,6 +296,7 @@ class Inkling2GPU(Qwen4GPU):
 
     def commit(self, n):
         prog, pos = self._pending[0], self._pending[1]
+        sel = self._sel_host(prog.tokens, prog) if self.hot_cache is not None and prog.tokens > 1 else None
         cp, g = self._commit_prog(prog)
         # (the states' device buffers as the last bind found them: then only nreal changes; a bind took 0.35 ms of
         # a round, the GPU idle)
@@ -174,6 +309,8 @@ class Inkling2GPU(Qwen4GPU):
             g.bind(self._params(pos, 1, n), dev)
             g.bound_key = key
         g.run()
+        if sel is not None:
+            self._score(prog.tokens, n, range(self.L), sel=sel)
         self.cache.n = pos + n
         self._pending = None
 
@@ -182,9 +319,9 @@ class Inkling2GPU(Qwen4GPU):
         return self._pack(compile_inkling2_step(Inkling2Emit(self, t, False, False, mix=True), t))
 
     def _moe_group(self, prog, i, h, idx, val, slog, out):
-        """The experts of layer i of a large group (gpu35._moe_fetch without its copies: resident, the tables
-        point at the slots; and a layer runs at more than one visit, which the copies' order of layer i + 2
-        after layer i does not take)."""
+        """The experts of layer i of a large group. Resident: tables point directly at VRAM slots (no copies).
+        Non-resident: visit-pipelined GP_FETCH into 2 MXFP8-sized staging buffers (v % 2 == i % 2 because
+        n_loop = 12 is even)."""
         from reclank.ir import program as P
         cfg = self.cfg
         st = self.stores[i]
@@ -192,7 +329,6 @@ class Inkling2GPU(Qwen4GPU):
         t = h.shape[0]
         P_ = t * k + t
         if i not in self.tables:
-            # (the tables of the slots: resident, they point at the experts' slots, no copies)
             self._make_tables()
             self._fill_tables()
         tg, tu, td, _ranges = self.tables[i]
@@ -202,9 +338,22 @@ class Inkling2GPU(Qwen4GPU):
         work = self._buf("work", lambda: np.zeros(8 + 2 * (E + 2) + 2 * P_ + 3 * tiles, np.int32))
         z = lambda *sh: P.lazy_zeros(sh)  # noqa: E731
         W = self._pair_rows(P_, gm.type, dm.type, shared[0] is not None)
+        do_fetch = getattr(self, "_compiling_fetch", False) and not self.resident
+        if do_fetch:
+            v = self._visit_idx
+            self._visit_idx += 1
+            assert (v % 2) == (i % 2), "inkling2 non-resident fetch expects even loop length (v=%d, layer=%d)" % (v, i)
+            prog.emit(P.FETCH_WAIT, v)
         prog.emit(P.KQ_GROUP_MOE, h, val, idx, t, k, E, hidden, inner, tg, tu, td, gm.type, dm.type, *shared, stype,
                   slog, work, self._tmp("act", lambda: z(W, 2 * inner)), self._tmp("act2", lambda: z(W, inner)),
                   self._tmp("de", lambda: z(W, hidden)), out, prog.slot("nreal"))
+        if do_fetch:
+            prog.emit(P.FETCH_DONE, v % 2)
+            vis = self._visits
+            if v + 2 < len(vis):
+                nxt = vis[v + 2][0]
+                ranges = self.tables[nxt][3]
+                prog.emit(P.FETCH, ranges, len(ranges), v + 2, v % 2)
 
     def _params(self, pos, t, nreal):
         cache = self.cache

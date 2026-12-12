@@ -15,6 +15,8 @@
  * Each pair has the operations of kq_moe_body: the same bits. */
 static void kq_rows_bf12_f(const uint8_t *w, size_t rb, int nr, int cols, const float *x, size_t xst,
                            int n, float *out, size_t ost);
+static void kq_rows_mxf8_f(const uint8_t *w, size_t rb, int nr, int cols, const float *x, size_t xst,
+                           int n, float *out, size_t ost);
 
 /* RECLANK_BF12_UNIT16 (1): the gate and up tasks of BF12 experts in units of
  * 16 rows; 0: 4. */
@@ -63,10 +65,20 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
     int ne = experts + shared;
     int P = t * k + (shared ? t : 0);
     int nph = hidden / 32, npi = inner / 32;
-    /* KQ_BF12 matrices read the float32 rows (hf, the act): kq_rows_bf12_f */
+    /* KQ_BF12 / KQ_MXF8 matrices read the float32 rows (hf, the act) */
     const int bf12 = (G.type == KQ_BF12 || U.type == KQ_BF12 || D.type == KQ_BF12 ||
                       (shared && (SG.type == KQ_BF12 || SU.type == KQ_BF12 || SD.type == KQ_BF12))) &&
                      hf != NULL;
+    const int mxf8 = (G.type == KQ_MXF8 || U.type == KQ_MXF8 || D.type == KQ_MXF8 ||
+                      (shared && (SG.type == KQ_MXF8 || SU.type == KQ_MXF8 || SD.type == KQ_MXF8))) &&
+                     hf != NULL;
+    const int flt = bf12 || mxf8;
+    const int all_flt = flt && (G.type == KQ_BF12 || G.type == KQ_MXF8) &&
+                        (U.w == NULL || U.type == KQ_BF12 || U.type == KQ_MXF8) &&
+                        (D.type == KQ_BF12 || D.type == KQ_MXF8) &&
+                        (!shared || ((SG.type == KQ_BF12 || SG.type == KQ_MXF8) &&
+                                     (SU.type == KQ_BF12 || SU.type == KQ_MXF8) &&
+                                     (SD.type == KQ_BF12 || SD.type == KQ_MXF8)));
     uint8_t *p = scratch;
     int *cnt = (int *)ma_take(&p, (size_t)(ne + 1) * 4);
     int *start = (int *)ma_take(&p, (size_t)(ne + 1) * 4);
@@ -97,22 +109,23 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
         xq2 = (int8_t *)ma_take(&p, (size_t)P * hidden);
         aq2 = (int8_t *)ma_take(&p, (size_t)P * inner);
     }
-    /* KQ_BF12: units of 16 rows too (a unit of 4 rows was 16 KB of a stream) */
-    int ngu = G.type == KQ_NVX || G.type == KQ_Q4X || (G.type == KQ_BF12 && kq_bf12_unit16()) ? 16 : 4;
-    int ndn = D.type == KQ_NVX || D.type == KQ_Q4X ? 16 : kq_ndn_rows();
+    /* KQ_BF12 / KQ_MXF8: units of 16 rows too */
+    int ngu = G.type == KQ_NVX || G.type == KQ_Q4X || (G.type == KQ_BF12 && kq_bf12_unit16()) ||
+              (G.type == KQ_MXF8 && inner % 16 == 0) ? 16 : 4;
+    int ndn = D.type == KQ_NVX || D.type == KQ_Q4X || (D.type == KQ_MXF8 && hidden % 16 == 0) ? 16 : kq_ndn_rows();
     /* the sums of xn and an of a pair: one plane, or with x2 (KQ_NVX) both */
     const size_t xns = (size_t)(hidden / 16) * (x2 && ngu == 16 ? 2 : 1);
     const size_t ans = (size_t)(inner / 16) * (x2 && ndn == 16 ? 2 : 1);
-    /* one token (a decode step; not KQ_BF12 or the units of 16 rows): every pair's x is the token's (tq,
+    /* one token (a decode step; not KQ_BF12/KQ_MXF8 or the units of 16 rows): every pair's x is the token's (tq,
      * ts, tm, tq2: no copy of it for each pair in the single region, 4 us of a layer's), and with the rows
      * form the down tasks write each pair's row in out (its index in the list: pair_tok holds it) in place
      * of de, so no moe_rows and its barriers after them (about 10 us). The same values. */
-    const int one = t == 1 && !bf12 && ngu != 16;
+    const int one = t == 1 && !flt && ngu != 16;
     const int direct = one && rows;
     #pragma omp single
     {
         double sb0 = mprof ? omp_get_wtime() : 0.0;
-        for (int j = 0; j < t; ++j) {
+        for (int j = 0; j < (all_flt ? 0 : t); ++j) {
             if (x2) {
                 kq_quant_row16(hf + (size_t)j * hidden, hidden, tq + (size_t)j * hidden,
                                tq2 + (size_t)j * hidden, ts + (size_t)j * nph, tm + (size_t)j * 2 * nph);
@@ -171,7 +184,7 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
             pair_of[q] = pos;
         }
         if (shared) {
-            for (int j = 0; j < t; ++j) {
+            for (int j = 0; j < (all_flt ? 0 : t); ++j) {
                 int pos = start[experts] + cnt[experts]++;
                 pair_tok[pos] = j;
                 pair_of[t * k + j] = pos;
@@ -182,10 +195,13 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
         /* the rows of the pairs, and the counters of the used experts */
         for (int q = 0; q < (one ? 0 : start[ne]); ++q) {
             int j = pair_tok[q];
-            if (bf12) {
-                /* the float32 rows for the KQ_BF12 matrices (in de, which the
+            if (flt) {
+                /* the float32 rows for the KQ_BF12 / KQ_MXF8 matrices (in de, which the
                  * down matrix of the pair writes after its gate and up) */
                 memcpy(de + (size_t)q * hidden, hf + (size_t)j * hidden, (size_t)hidden * 4);
+                if (all_flt) {
+                    continue;
+                }
             }
             memcpy(xq + (size_t)q * hidden, tq + (size_t)j * hidden, (size_t)hidden);
             memcpy(xs + (size_t)q * nph, ts + (size_t)j * nph, (size_t)nph * 4);
@@ -292,6 +308,9 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
         if (m.type == KQ_BF12) {
             kq_rows_bf12_f(w + (size_t)r * rb, rb, ngu, hidden, de + (size_t)s0 * hidden,
                            (size_t)hidden, n, act + (size_t)s0 * 2 * inner + rr, (size_t)2 * inner);
+        } else if (m.type == KQ_MXF8 && mxf8) {
+            kq_rows_mxf8_f(w + (size_t)r * rb, rb, ngu, hidden, de + (size_t)s0 * hidden,
+                           (size_t)hidden, n, act + (size_t)s0 * 2 * inner + rr, (size_t)2 * inner);
         } else {
             kq_rows_n2(w + (size_t)r * rb, rb, m.type, ngu, hidden, one ? tq : xq + (size_t)s0 * hidden,
                        one ? ts : xs + (size_t)s0 * nph, one ? tm : xm + (size_t)s0 * 2 * nph, xn + (size_t)s0 * xns,
@@ -324,6 +343,12 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
                         a[i] = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v))) *
                                a[inner + i];
                     }
+                } else if (gelu & 4) {
+                    /* Inkling 2 SoftcappedSwiGLU (kq_moe_body act bit 32768) */
+                    for (int i = 0; i < inner; ++i) {
+                        a[i] = 4.f * tanhf(a[i] * 0.25f) * (1.f / (1.f + expf(-a[i]))) *
+                               (25.f * tanhf(a[inner + i] * 0.04f));
+                    }
                 } else if (gelu & 2) {
                     /* the clamped SwiGLU (kq_moe_body act bit 512) */
                     for (int i = 0; i < inner; ++i) {
@@ -339,19 +364,21 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
                         tq6_rot32(a + 32 * g, 0);
                     }
                 }
-                if (x2) {
-                    kq_quant_row16(a, inner, aq + (size_t)q * inner, aq2 + (size_t)q * inner,
-                                   as + (size_t)q * npi, am + (size_t)q * 2 * npi);
-                } else {
-                    for (int g = 0; g < npi; ++g) {
-                        kq_quant_part(a, g, aq + (size_t)q * inner, as + (size_t)q * npi,
-                                      am + (size_t)q * 2 * npi);
-                    }
-                }
-                if (ndn == 16) {
-                    kq_x16_xsum(D.type, aq + (size_t)q * inner, inner, an + (size_t)q * ans);
+                if (!all_flt) {
                     if (x2) {
-                        kq_x16_xsum(D.type, aq2 + (size_t)q * inner, inner, an + (size_t)q * ans + inner / 16);
+                        kq_quant_row16(a, inner, aq + (size_t)q * inner, aq2 + (size_t)q * inner,
+                                       as + (size_t)q * npi, am + (size_t)q * 2 * npi);
+                    } else {
+                        for (int g = 0; g < npi; ++g) {
+                            kq_quant_part(a, g, aq + (size_t)q * inner, as + (size_t)q * npi,
+                                          am + (size_t)q * 2 * npi);
+                        }
+                    }
+                    if (ndn == 16) {
+                        kq_x16_xsum(D.type, aq + (size_t)q * inner, inner, an + (size_t)q * ans);
+                        if (x2) {
+                            kq_x16_xsum(D.type, aq2 + (size_t)q * inner, inner, an + (size_t)q * ans + inner / 16);
+                        }
                     }
                 }
             }
@@ -397,6 +424,9 @@ static void kq_moe_small_body(const int32_t *ids, const float *val, int t, int k
         int n = start[e + 1] - s0;
         if (m.type == KQ_BF12) {
             kq_rows_bf12_f(w + (size_t)r * rb, rb, ndn, inner, act + (size_t)s0 * 2 * inner,
+                           (size_t)2 * inner, n, de + (size_t)s0 * hidden + r, (size_t)hidden);
+        } else if (m.type == KQ_MXF8 && mxf8) {
+            kq_rows_mxf8_f(w + (size_t)r * rb, rb, ndn, inner, act + (size_t)s0 * 2 * inner,
                            (size_t)2 * inner, n, de + (size_t)s0 * hidden + r, (size_t)hidden);
         } else {
             kq_rows_n2(w + (size_t)r * rb, rb, m.type, ndn, inner, aq + (size_t)s0 * inner,

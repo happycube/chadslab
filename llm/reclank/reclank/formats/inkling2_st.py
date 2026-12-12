@@ -225,6 +225,7 @@ class Inkling2Source:
             e_p = "model.llm." + p + "mlp.experts."
             cols, rows, E = self.tensors[gname][0]
             sel = slice(None) if half is None else slice(half, None, 2)
+            from reclank.runtime import numa
             if kind == "nvx":
                 ws, ss, gs = [], [], []
                 amax = self._get(p + "mlp.experts.%s_weight_amax" % srcn)
@@ -233,10 +234,10 @@ class Inkling2Source:
                     ws.append(np.ascontiguousarray(self.st.get_rows(e_p + srcn + "_weight", e, e + 1, dtype=None)[0][sel]))
                     ss.append(np.ascontiguousarray(self.st.get_rows(e_p + srcn + "_weight_scale", e, e + 1, dtype=None)[0][sel]))
                     gs.append(np.float32(amax[e]) / den)
-                out = np.empty(E * rows * cops.kq_nvx_row_bytes(cols), np.uint8)
+                out = numa.empty_on(E * rows * cops.kq_nvx_row_bytes(cols), np.uint8, 0)
                 cops.kq_nvx_pack(ws, ss, gs, rows, cols, out)
                 return out
-            out = np.empty((E, rows, mxf8_row_bytes(cols)), np.uint8)
+            out = numa.empty_on((E, rows, mxf8_row_bytes(cols)), np.uint8, 0)
             for e in range(E):
                 c = self.st.get_rows(e_p + srcn + "_weight", e, e + 1, dtype=None)[0][sel]
                 s = self.st.get_rows(e_p + srcn + "_weight_scale", e, e + 1, dtype=None)[0][sel]

@@ -575,31 +575,7 @@ class QwenGPU(WarmPool, ProgramLRU):
             # ctx (or RECLANK_GPU_CTX): the tokens of the largest cache that will
             # be attached; the hot experts leave room for it (_kv_bytes)
             self.ctx = int(ctx or os.environ.get("RECLANK_GPU_CTX", "0") or 0)
-            if hot_gb is None:
-                # n slots take L n per; the two buffers take 2 (E - n) per.
-                head = self._gpu_bytes("output.weight")
-                # the programs (RECLANK_GPU_PROGRAM_GB): 2 GB, 4.5 with mixed
-                # groups of 4096 rows. With the NVFP4 experts (smaller: 2 E per
-                # leaves less) the graph of the mixed group of 4096 rows did not
-                # fit with 2 GB, and with 3 GB only when 1.12 GB more was free (the
-                # room of the image encoder, bench_prompt_real --lend-gb): a
-                # server with no encoder failed at its first long prompt.
-                prog_gb = float(os.environ.get("RECLANK_GPU_PROGRAM_GB",
-                                               4.5 if self.mix_size >= 4096 else 2.0))
-                room = self.free0 - self._dense_bytes() - head - prog_gb * 1e9 - self._kv_bytes(self.ctx)
-                if self.mix_size > 0:
-                    # The prompts run as mixed groups, whose copies go to a ring of
-                    # the pool (_pool_room): never the large groups of the two
-                    # buffers (prefill: the rest under MIX_MIN runs in split groups).
-                    # The ring keeps MIX_RING experts (a ring of 189 gave 367 tok/s at
-                    # 32K, of 0 to 3 267); with the BF12 experts of the weightkeeper
-                    # (7.5 MB) the two buffers (7.7 GB) left 1 slot a layer.
-                    n = int(max(1, (room - MIX_RING * per) // (self._pool_layer_count(model) * per)))
-                else:
-                    Lp = self._pool_layer_count(model)
-                    n = int(max(1, (room - 2 * E * per) // ((Lp - 2) * per)))
-            else:
-                n = int(max(1, hot_gb * 1e9 // (L * per)))
+            n = self._plan_n_slots(model, hot_gb, per)
             self.n_slots = n = min(E, n)
             # every expert on the GPU (LFM2.5 with RQ4_K experts: 64 of 64): the
             # MoE of a step or a small group runs on the GPU alone (no split, no
@@ -615,14 +591,14 @@ class QwenGPU(WarmPool, ProgramLRU):
             kept = getattr(model.g, "kept", False)
             if kept:
                 self._kept_split()
-            elif not moe_parts.wanted():
+            elif not self.resident and (not moe_parts.wanted() or self._prefer_dual_numa()):
                 self._numa_copy_experts()
             self._dram_experts()
             # the parts with the weightkeeper when its experts are whole on each
-            # node (keep_exl3, --copies both): each part reads its rows in the
-            # copy of its node, no copy of them
-            whole = kept and self._kept_whole()
-            if moe_parts.wanted() and not getattr(self, "zc_dev", None) and (whole or not kept):
+            # node (keep_exl3, --copies both), or with full dual-node copies: each
+            # part reads its rows in the copy of its node, no copy of them
+            whole = (kept and self._kept_whole()) or self._has_whole_numa()
+            if moe_parts.wanted() and not self.resident and not getattr(self, "zc_dev", None) and (whole or not kept):
                 layers = [i for i in range(self.L + 1)
                           if "blk.%d.ffn_gate_exps.weight" % i in model.g.tensors]
                 names = ("gate_proj", "up_proj", "down_proj")
@@ -640,6 +616,32 @@ class QwenGPU(WarmPool, ProgramLRU):
             self._calib_nodes()
         self._host_keys = set(self.__dict__)        # the host half (runtime.remake)
         self._device_init()
+
+    def _prefer_dual_numa(self):
+        return False
+
+    def _has_whole_numa(self):
+        return (bool(getattr(self, "numa_mats1", None))
+                and not getattr(self, "numa_slot0", None)
+                and not getattr(self, "numa_slot1", None))
+
+    def _plan_n_slots(self, model, hot_gb, per):
+        """Hot expert slots per layer from free0, dense, head, program room, and ctx KV cache."""
+        E, L = self.E, self.L
+        if hot_gb is None:
+            head = self._gpu_bytes("output.weight")
+            prog_gb = float(os.environ.get("RECLANK_GPU_PROGRAM_GB",
+                                           4.5 if self.mix_size >= 4096 else 2.0))
+            room = self.free0 - self._dense_bytes() - head - prog_gb * 1e9 - self._kv_bytes(self.ctx)
+            if self.mix_size > 0:
+                return int(max(1, (room - MIX_RING * per) // (self._pool_layer_count(model) * per)))
+            Lp = self._pool_layer_count(model)
+            return int(max(1, (room - 2 * E * per) // ((Lp - 2) * per)))
+        return int(max(1, hot_gb * 1e9 // (L * per)))
+
+    def _stage_per(self):
+        """Per-expert staging buffer bytes (gate, up, down) for large fetch groups."""
+        return self.per
 
     def _expert_per(self, model):
         """The bytes of one expert of each matrix (gate, up, down): the blocks of the pool (ExpertPool)
@@ -1744,9 +1746,15 @@ class QwenGPU(WarmPool, ProgramLRU):
             fls = getattr(prog, "_fls", None)
             if fls is None:
                 fls = prog._fls = {}
-            fl = fls.get(i)
+            fcnt = getattr(prog, "_fl_cnt", None)
+            if fcnt is None:
+                fcnt = prog._fl_cnt = {}
+            vi = fcnt.get(i, 0)
+            fcnt[i] = vi + 1
+            fkey = i if vi == 0 else (i, vi)
+            fl = fls.get(fkey)
             if fl is None:
-                fl = fls[i] = pinned((2,), np.int64, free=True)
+                fl = fls[fkey] = pinned((2,), np.int64, free=True)
                 fl[:] = 0
                 prog.keep.append(fl)
             prog.emit(P.SIGNAL, fl[0:1], prog.slot("seq"), h, hp, hp.nbytes, cold_val, vp,
@@ -1949,7 +1957,7 @@ class QwenGPU(WarmPool, ProgramLRU):
         # experts of a layer change: _fill_tables makes them again if more)
         cold = self.E - min(int((st["slots"] >= 0).sum()) for st in self.stores.values())
         self.stage_cold = cold
-        self.stage = [[Buffer(max(1, cold * nb)) for nb in self.per] for _ in range(2)]
+        self.stage = [[Buffer(max(1, cold * nb)) for nb in self._stage_per()] for _ in range(2)]
         for i in self.moe_layers:
             self.tables[i] = (np.zeros(self.E, np.int64), np.zeros(self.E, np.int64),
                               np.zeros(self.E, np.int64), np.zeros((3 * self.E, 3), np.int64))
@@ -1968,7 +1976,7 @@ class QwenGPU(WarmPool, ProgramLRU):
                 for b in bufs:
                     b.free()
             self.stage_cold = cold
-            self.stage = [[Buffer(max(1, cold * nb)) for nb in self.per] for _ in range(2)]
+            self.stage = [[Buffer(max(1, cold * nb)) for nb in self._stage_per()] for _ in range(2)]
         for i in self.moe_layers:
             st = self.stores[i]
             tabs, ranges = self.tables[i][:3], self.tables[i][3]
@@ -2739,7 +2747,7 @@ class QwenGPU(WarmPool, ProgramLRU):
             return True
         if not self.moe_layers:
             return False
-        need = 2 * (self.E - self.n_slots) * sum(self.per)
+        need = 2 * (self.E - self.n_slots) * sum(self._stage_per())
         return mem_info()[0] >= need + 0.5e9
 
     def _sizes(self, rem, room):

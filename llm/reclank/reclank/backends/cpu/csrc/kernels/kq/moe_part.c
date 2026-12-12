@@ -244,8 +244,11 @@ static inline void kq_part_units(int64_t per, int64_t P, int lt, int team, int64
 
 /* The act of one column (phase C's operations): flag 128 silu(min(g, 10)) clamp(u, -10, 10) times the
  * weight of the pair, flag 512 without the weight, else gelu or silu of g times u. */
-static inline float kq_part_act(float g, float u, int dsv, int clamp, int gelu, float wq)
+static inline float kq_part_act(float g, float u, int dsv, int clamp, int gelu, float wq, int ink)
 {
+    if (ink) {
+        return 4.f * tanhf(g * 0.25f) * (1.f / (1.f + expf(-g))) * (25.f * tanhf(u * 0.04f));
+    }
     if (dsv) {
         float gg = fminf(g, 10.f), uu = fminf(fmaxf(u, -10.f), 10.f);
         return ma_silu(gg) * uu * wq;
@@ -481,8 +484,9 @@ static void kq_moe_spec_body(const float *hf, int t, int k, int experts, const i
     const size_t rbd = kq_row_bytes((int)pm[9], inner);
     int bf_ngu = 8, bf_ndn = 8;
     kq_bf12_part_cfg(&bf_ngu, &bf_ndn);
-    const int ngu = (f32_router && pm[1] == KQ_BF12 && pm[5] == KQ_BF12) ? bf_ngu : 16;
-    const int ndn = (f32_router && pm[9] == KQ_BF12) ? bf_ndn : 16;
+    const int ngu = (f32_router && (pm[1] == KQ_BF12 || pm[1] == KQ_MXF8) &&
+                     (pm[5] == KQ_BF12 || pm[5] == KQ_MXF8)) ? bf_ngu : 16;
+    const int ndn = (f32_router && (pm[9] == KQ_BF12 || pm[9] == KQ_MXF8)) ? bf_ndn : 16;
     const int dn_on = f32_router ? qw_dn : ds_dn;
     const int assign = f32_router ? qw_assign : 1;
     const int pref = f32_router ? qw_pref : 0;
@@ -701,7 +705,9 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
          * the pairs (xf) and the act (arow), kq_rows_bf12_f as kq_moe_body */
         xf = (float *)ma_take(&p, (size_t)P * hidden * 4);
     }
-    const int gbf = Gt == KQ_BF12, ubf = Ut == KQ_BF12, dbf = Dt == KQ_BF12;
+    const int gbf = Gt == KQ_BF12 || Gt == KQ_MXF8;
+    const int ubf = Ut == KQ_BF12 || Ut == KQ_MXF8;
+    const int dbf = Dt == KQ_BF12 || Dt == KQ_MXF8;
     int bf_ngu = 8, bf_ndn = 8;
     const int bf_fast = kq_bf12_part_cfg(&bf_ngu, &bf_ndn);
     const int bf_gu = (bf_fast & 1) && gbf && ubf && !e3;
@@ -721,6 +727,7 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
     /* flag 512 (GLM-5.3): the act is silu(min(g, 10)) clamp(u, -10, 10), the
      * weights of the pairs as usual */
     const int clamp = (flags & 512) != 0;
+    const int ink = (flags & 32768) != 0;
     /* flag 1024 (FP4-Local, docs/FP4LOCAL_PLAN.md): the A16 contract of b12x on KQ_NVX experts: the
      * float rows of x (bfloat16 values), the exact products (kq_nvx_rows_f), g and u to bfloat16 and
      * h = bf16(bf16(g sigma(g)) u) (kq_b12x_act), the raw down sums D2, and each pair's row y =
@@ -935,27 +942,27 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             const uint8_t *wu = Uw + (size_t)e * Us + (size_t)(Ur + r16) * rbu;                    \
             if (n <= 4 && ngu <= 16) {                                                             \
                 float gbuf[4 * 16], ubuf[4 * 16];                                                  \
-                kq_rows_bf12_f(wg, rbg, ngu, hidden, xr, (size_t)hidden, n, gbuf, (size_t)ngu);    \
-                kq_rows_bf12_f(wu, rbu, ngu, hidden, xr, (size_t)hidden, n, ubuf, (size_t)ngu);    \
+                kq_rows_flt_f(Gt, wg, rbg, ngu, hidden, xr, (size_t)hidden, n, gbuf, (size_t)ngu); \
+                kq_rows_flt_f(Ut, wu, rbu, ngu, hidden, xr, (size_t)hidden, n, ubuf, (size_t)ngu); \
                 for (int jj = 0; jj < n; ++jj) {                                                   \
                     int q_ = s0 + jj;                                                              \
                     float wq_ = dsv ? val[pair_q[q_]] : 0.f;                                       \
                     float *o_ = act2 + (size_t)q_ * inner + a0 + r16;                              \
                     const float *gp_ = gbuf + (size_t)jj * ngu, *up_ = ubuf + (size_t)jj * ngu;    \
                     for (int i_ = 0; i_ < ngu; ++i_) {                                             \
-                        o_[i_] = kq_part_act(gp_[i_], up_[i_], dsv, clamp, gelu, wq_);             \
+                        o_[i_] = kq_part_act(gp_[i_], up_[i_], dsv, clamp, gelu, wq_, ink);        \
                     }                                                                              \
                 }                                                                                  \
             } else {                                                                               \
-                kq_rows_bf12_f(wg, rbg, ngu, hidden, xr, (size_t)hidden, n,                        \
-                               act + (size_t)s0 * 2 * ni + r16, (size_t)2 * ni);                   \
-                kq_rows_bf12_f(wu, rbu, ngu, hidden, xr, (size_t)hidden, n,                        \
-                               act + (size_t)s0 * 2 * ni + ni + r16, (size_t)2 * ni);              \
+                kq_rows_flt_f(Gt, wg, rbg, ngu, hidden, xr, (size_t)hidden, n,                     \
+                              act + (size_t)s0 * 2 * ni + r16, (size_t)2 * ni);                    \
+                kq_rows_flt_f(Ut, wu, rbu, ngu, hidden, xr, (size_t)hidden, n,                     \
+                              act + (size_t)s0 * 2 * ni + ni + r16, (size_t)2 * ni);               \
                 for (int q_ = s0; q_ < s0 + n; ++q_) {                                             \
                     const float *a_ = act + (size_t)q_ * 2 * ni, wq_ = dsv ? val[pair_q[q_]] : 0.f;\
                     float *o_ = act2 + (size_t)q_ * inner + a0;                                    \
                     for (int i_ = r16; i_ < r16 + ngu; ++i_) {                                     \
-                        o_[i_] = kq_part_act(a_[i_], a_[ni + i_], dsv, clamp, gelu, wq_);          \
+                        o_[i_] = kq_part_act(a_[i_], a_[ni + i_], dsv, clamp, gelu, wq_, ink);     \
                     }                                                                              \
                 }                                                                                  \
             }                                                                                      \
@@ -965,8 +972,8 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
                                 : Gw + (size_t)e * Gs + (size_t)(Gr + r) * rbg;                    \
         if (isup ? ubf : gbf) {                                                                    \
             const float *xr = direct_x ? xf + (size_t)pair_tok[s0] * hidden : xf + (size_t)s0 * hidden; \
-            kq_rows_bf12_f(w, isup ? rbu : rbg, ngu, hidden, xr, (size_t)hidden,                   \
-                           n, act + (size_t)s0 * 2 * ni + rr, (size_t)2 * ni);                     \
+            kq_rows_flt_f(isup ? Ut : Gt, w, isup ? rbu : rbg, ngu, hidden, xr, (size_t)hidden,    \
+                          n, act + (size_t)s0 * 2 * ni + rr, (size_t)2 * ni);                      \
             break;                                                                                 \
         }                                                                                          \
         if (b12x) {                                                                                \
@@ -989,7 +996,7 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
                 const float *a_ = act + (size_t)q_ * 2 * ni, wq_ = dsv ? val[pair_q[q_]] : 0.f;    \
                 float *o_ = act2 + (size_t)q_ * inner + a0;                                        \
                 for (int i_ = r16; i_ < r16 + ngu; ++i_) {                                         \
-                    o_[i_] = kq_part_act(a_[i_], a_[ni + i_], dsv, clamp, gelu, wq_);              \
+                    o_[i_] = kq_part_act(a_[i_], a_[ni + i_], dsv, clamp, gelu, wq_, ink);         \
                 }                                                                                  \
             }                                                                                      \
             break;                                                                                 \
@@ -1076,6 +1083,13 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             }
             continue;
         }
+        if (ink) {
+            for (int i = 0; i < ni; ++i) {
+                o[i] = 4.f * tanhf(a[i] * 0.25f) * (1.f / (1.f + expf(-a[i]))) *
+                       (25.f * tanhf(a[ni + i] * 0.04f));
+            }
+            continue;
+        }
         if (clamp) {
             for (int i = 0; i < ni; ++i) {
                 o[i] = ma_silu(fminf(a[i], 10.f)) * fminf(fmaxf(a[ni + i], -10.f), 10.f);
@@ -1111,7 +1125,9 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             float *ar = act + (size_t)q * inner;
             for (int i = 128 * b; i < 128 * (b + 1); ++i) {
                 float v = gr[i];
-                ar[i] = clamp ? ma_silu(fminf(v, 10.f)) * fminf(fmaxf(gr[inner + i], -10.f), 10.f)
+                ar[i] = ink ? 4.f * tanhf(v * 0.25f) * (1.f / (1.f + expf(-v))) *
+                                  (25.f * tanhf(gr[inner + i] * 0.04f))
+                        : clamp ? ma_silu(fminf(v, 10.f)) * fminf(fmaxf(gr[inner + i], -10.f), 10.f)
                         : gelu ? 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v))) *
                                      gr[inner + i]
                                : ma_silu(v) * gr[inner + i];
@@ -1178,14 +1194,14 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             const float *ar = bf_skip_d ? act2 + (size_t)s0 * inner : arow + (size_t)s0 * inner;   \
             if (direct_out) {                                                                      \
                 if (n == 1) {                                                                      \
-                    kq_rows_bf12_f(w, rbd, ndn, inner, ar, (size_t)inner, 1,                       \
-                                   out + (size_t)pair_q[s0] * hidden + c0 + r, (size_t)ndn);       \
+                    kq_rows_flt_f(Dt, w, rbd, ndn, inner, ar, (size_t)inner, 1,                    \
+                                  out + (size_t)pair_q[s0] * hidden + c0 + r, (size_t)ndn);        \
                 } else {                                                                           \
                     float dbuf[4 * 16];                                                            \
                     for (int j0 = 0; j0 < n; j0 += 4) {                                            \
                         int m_ = n - j0 < 4 ? n - j0 : 4;                                          \
-                        kq_rows_bf12_f(w, rbd, ndn, inner, ar + (size_t)j0 * inner, (size_t)inner, \
-                                       m_, dbuf, (size_t)ndn);                                     \
+                        kq_rows_flt_f(Dt, w, rbd, ndn, inner, ar + (size_t)j0 * inner,             \
+                                      (size_t)inner, m_, dbuf, (size_t)ndn);                       \
                         for (int jj = 0; jj < m_; ++jj) {                                          \
                             memcpy(out + (size_t)pair_q[s0 + j0 + jj] * hidden + c0 + r,           \
                                    dbuf + (size_t)jj * ndn, (size_t)ndn * 4);                      \
@@ -1193,8 +1209,8 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
                     }                                                                              \
                 }                                                                                  \
             } else {                                                                               \
-                kq_rows_bf12_f(w, rbd, ndn, inner, ar, (size_t)inner, n,                           \
-                               de + (size_t)s0 * nd + r, (size_t)nd);                              \
+                kq_rows_flt_f(Dt, w, rbd, ndn, inner, ar, (size_t)inner, n,                        \
+                              de + (size_t)s0 * nd + r, (size_t)nd);                               \
             }                                                                                      \
             break;                                                                                 \
         }                                                                                          \

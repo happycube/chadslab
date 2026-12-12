@@ -133,6 +133,8 @@ __global__ void __launch_bounds__(INK_RN_T) k_ink_mixn(const gp_rec *r0, const i
 /* The runner's router of a step (runner.cu ink_router): GP_KQ_LINEAR r of float32 rows (one token, E <= 128 of
  * them) and GP_ROUTER_SIG rs of its logits in one launch (k_kq_linear's blocks; the last's warp the choices). */
 __global__ void __launch_bounds__(32 * KQ_RPB) k_ink_router(const gp_rec *r, const int64_t *e, const gp_rec *rs);
+int ink_fgn_mixn_on(void);
+void ink_fgn_mixn_launch(const gp_rec *dr, const int64_t *denv, int na, int nn, int H, int t, cudaStream_t s);
 
 /* GP_KQ_HOT_MOE's KQ_NVX experts of a step (Inkling's act: the runner's choice) as k_kqh_nvx_q (its grid and bits),
  * a lane a row pair of a block of 32 columns (no shuffles), x in shared memory; KS warps a group of 16 rows, each
@@ -142,6 +144,10 @@ __global__ void __launch_bounds__(32 * KQ_RPB) k_ink_router(const gp_rec *r, con
 template <int KS, bool X2>
 __global__ void __launch_bounds__(32 * KS) k_ink_nvx(const gp_rec *r, const int64_t *e, int dn, const int8_t *xq,
                                                     const int8_t *xl, const float *xs);
+int ink_nvx_fuse_on(void);
+void ink_nvx_fuse_launch(const gp_rec *dr, const int64_t *denv, int rot, int dsum, unsigned tk,
+                         int64_t inner, int64_t hidden, int8_t *kqx, int8_t *kqx_lo, float *xs,
+                         size_t act_off, cudaStream_t s);
 /* GP_KQ_HOT_MOE's act (k_kqh_act's) and its int16 form in two planes (k_quant_x2's) in one kernel: n values */
 __global__ void __launch_bounds__(256) k_ink_actq(const gp_rec *r, const int64_t *e, int rot, int8_t *qh, int8_t *ql,
                                                   float *xs, float *xsum, int n);
@@ -149,12 +155,16 @@ __global__ void __launch_bounds__(256) k_ink_actq(const gp_rec *r, const int64_t
  * bfloat16 once in shared memory (cols floats, dynamic), R rows a warp, 4 warps; dn 0 gate and up, 1 down. */
 template <int R>
 __global__ void __launch_bounds__(128) k_ink_mxf8(const gp_rec *r, const int64_t *e, int dn);
+int ink_mxf8_fuse_on(void);
+void ink_mxf8_fuse_launch(const gp_rec *dr, const int64_t *denv, int rot, int dsum, unsigned tk,
+                          int64_t inner, int64_t hidden, cudaStream_t s);
 
 /* The runner's batch of a step's few long KQ_BF12 rows (runner.cu ink_down_batch: the message gates' downs): a block
  * INK_DN_R rows of a record, a warp each 512 columns (at most INK_DN_W warps: 8192 columns). */
 #define INK_DN_R 4
 #define INK_DN_W 16
 __global__ void __launch_bounds__(32 * INK_DN_W) k_ink_down_n(const gp_rec *r0, const int64_t *e, int n);
+void ink_down_nt_launch(const gp_rec *dr, const int64_t *denv, int n, int t, unsigned db, unsigned dw, cudaStream_t s);
 
 /* GP_KQ_GROUP_MOE's KQ_NVX experts of a prompt's group with x in its int16 form on the tensor cores (the runner's
  * choice for Inkling's act: DN 0 gate and up, 1 down; KT_SMEM_X2(64, 2) bytes of shared memory) */

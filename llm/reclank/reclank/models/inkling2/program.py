@@ -179,7 +179,7 @@ class Inkling2Prog:
     """Inkling 2 Mini as QwenGPU takes a model: g (Inkling2Source), cfg, K / M (matrices), F (float32
     tensors), embed (the normed embeddings)."""
 
-    moe_act = 0
+    moe_act = 32768     # Inkling2LoopSoftcappedSwiGLU for CPU cold experts (kernels/kq/moe.c)
     rot_experts = False
     dense = "bf12"
 
