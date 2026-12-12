@@ -112,9 +112,76 @@ def config_from_gguf(g):
     # Qwen4-35B-A3B: an int16 cache unless RECLANK_QWEN_KV says otherwise. Its int8 values gave KL
     # 0.064 to the float32 reference over the first 2048 rows of a document (top-1 91.5%), int16
     # 0.001 (99.5%): QWEN4_PLAN.md. With the float32 keys of the indexer, 30.1 KB a token in place of 17.7.
-    if m.get("reclank.chat") == "qwen4" and not os.environ.get("RECLANK_QWEN_KV"):
+    if (m.get("reclank.chat") == "qwen4" or (a == "qwen4exp" and cfg.ple_row == 128)) and not os.environ.get("RECLANK_QWEN_KV"):
         cfg.kv_form = "int16"
     return cfg
+
+
+class _FusedQwen4View:
+    """Zero-copy view splitting llama.cpp/Unsloth fused Qwen4 GGUF matrices
+    (hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha) into the individual row ranges
+    expected by Qwen4 / compile_qwen4_step."""
+
+    def __init__(self, g, cfg):
+        from reclank.formats.gguf import tensor_bytes
+        self._g = g
+        self._slices = {}
+        self.tensors = dict(g.tensors)
+        hc, lr = cfg.hc_count, cfg.hc_lowrank
+        cd, vd, vh = cfg.conv_dim, cfg.lin_value_dim, cfg.lin_v_heads
+        for i in range(cfg.num_hidden_layers + 1):
+            b = "blk.%d." % i
+            splits = [
+                (b + "hc_attn_down_inject.weight", [(b + "hc_attn_down.weight", 0, lr),
+                                                    (b + "hc_attn_inject.weight", lr, lr + hc)]),
+                (b + "hc_ffn_down_inject.weight", [(b + "hc_ffn_down.weight", 0, lr),
+                                                   (b + "hc_ffn_inject.weight", lr, lr + hc)]),
+                (b + "attn_qkv_gate.weight", [(b + "attn_qkv.weight", 0, cd),
+                                              (b + "attn_gate.weight", cd, cd + vd)]),
+                (b + "ssm_beta_alpha.weight", [(b + "ssm_beta.weight", 0, vh),
+                                               (b + "ssm_alpha.weight", vh, 2 * vh)]),
+            ]
+            for src, parts in splits:
+                if src not in g.tensors:
+                    continue
+                dims, t, off = g.tensors[src]
+                cols, rows = int(dims[0]), int(dims[1])
+                rb = tensor_bytes((cols, 1), t)
+                assert parts[-1][2] == rows, (src, dims, parts)
+                del self.tensors[src]
+                for dst, r0, r1 in parts:
+                    self._slices[dst] = (src, r0, r1, cols, t, rb)
+                    self.tensors[dst] = ((cols, r1 - r0), t, off + r0 * rb)
+
+    def __getattr__(self, name):
+        return getattr(self._g, name)
+
+    def raw(self, name):
+        sl = self._slices.get(name)
+        if sl is None:
+            return self._g.raw(name)
+        src, r0, r1, cols, t, rb = sl
+        blocks, _dims, _t = self._g.raw(src)
+        return blocks.view(np.uint8).reshape(-1)[r0 * rb:r1 * rb], (cols, r1 - r0), t
+
+    def dequant(self, name, rows=None):
+        sl = self._slices.get(name)
+        if sl is None:
+            return self._g.dequant(name, rows=rows)
+        src, r0, r1, _cols, _t, _rb = sl
+        if rows is None:
+            r = np.arange(r0, r1, dtype=np.int64)
+        else:
+            r = np.asarray(rows, dtype=np.int64) + r0
+        return self._g.dequant(src, rows=r)
+
+    @staticmethod
+    def wrap(g, cfg):
+        if any(k in g.tensors for k in ("blk.0.hc_attn_down_inject.weight",
+                                        "blk.0.attn_qkv_gate.weight",
+                                        "blk.0.ssm_beta_alpha.weight")):
+            return _FusedQwen4View(g, cfg)
+        return g
 
 
 
@@ -290,6 +357,7 @@ class Qwen4(QwenGGUF):
                 # The MTP layer (blk.<layers>) is in its own file.
                 self.g.attach(mtp)
             self.cfg = cfg or config_from_gguf(self.g)
+            self.g = _FusedQwen4View.wrap(self.g, self.cfg)
         self.n_layers = layers or self.cfg.num_hidden_layers
         self._deq = {}
         # FP4-Local's FP8 cache: the int8 cache holds E4M3 codes (a state of the process)
@@ -717,7 +785,7 @@ def compile_qwen4_step(model, t, verify=False, mtp=False):
             model.emit_attn_qsa(prog, qout, base, scores, att, t, pos, sel, c, maxsel, form)
             if form == 4:
                 prog.emit(P.TQ_ROT, att, t * nq * hd // 32, 1)
-        if ratio(i) == 0:
+        if mtp or ratio(i) == 0:
             # A dense layer (the MTP layer).
             attn_qsa(dense)
             prog.emit(P.SIGMUL, att, gate, att, t * nq * hd)

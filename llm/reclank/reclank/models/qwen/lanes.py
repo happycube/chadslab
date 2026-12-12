@@ -95,9 +95,11 @@ class Lane:
         ips = {i: st.get("ip") for i, st in dev.stores.items()}
         arenas, sel_bufs = dev.arenas, dev.sel_bufs
         dev.arenas, dev.sel_bufs = self.arenas, self.sel_bufs
+        dev._no_spec = True
         try:
             prog = dev._compile(t, verify=verify)
         finally:
+            dev._no_spec = False
             dev.arenas, dev.sel_bufs = arenas, sel_bufs
             # its cold lists (the selection of its step, for HotCache); the
             # model's stay those of lane A

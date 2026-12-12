@@ -342,34 +342,43 @@ HC_PRE = os.environ.get("RECLANK_GPU_HC_PRE", "1") != "0"
 
 def _fuse_hc(prog, recs, t):
     """The input of a block of Qwen3.8 from its normed streams (qwen38
-    compile_qwen4_step hc_pre: KQ_LINEAR of the BF12 down matrix on hn,
-    HC_ACT, KQ_LINEAR of the BF12 up matrix, HC_MIX, and the KQ_LINEAR of the
-    float32 inject matrix on hn) as one GP_HC_PRE (k_hc_pre_down,
+    compile_qwen4_step hc_pre: KQ_LINEAR of the BF12 or Q8_R down matrix on hn,
+    HC_ACT, KQ_LINEAR of the BF12 or Q8_R up matrix, HC_MIX, and the KQ_LINEAR
+    of the float32 or Q8_R inject matrix on hn) as one GP_HC_PRE (k_hc_pre_down,
     k_hc_pre_up) for t <= 4 tokens."""
     if not HC_PRE or t > 4:
         return recs
+    q8_ok = os.environ.get("RECLANK_GPU_HC_PRE_Q8", "1") != "0"
     out, i = [], 0
     lit = lambda a: a[1] if a[0] == P.T_INT else None  # noqa: E731
     while i < len(recs):
         if i + 3 < len(recs) and [recs[i + k][0] for k in range(4)] == [P.KQ_LINEAR, P.HC_ACT, P.KQ_LINEAR,
                                                                          P.HC_MIX]:
             d, act, u, mix = (recs[i + k][1] for k in range(4))
-            ok = (lit(d[5]) == 57 and lit(u[5]) == 57 and d[3] == mix[0] and d[9] == act[0] and
+            dt, ut = lit(d[5]), lit(u[5])
+            wt_ok = (dt == 57 and ut == 57) or (q8_ok and dt == 100 and ut == 100)
+            ok = (wt_ok and d[3] == mix[0] and d[9] == act[0] and
                   act[1] == u[3] and u[9] == mix[1] and lit(d[8]) is not None and lit(d[8]) <= 4)
             if ok:
                 inj = None
                 n = 4
                 if i + 4 < len(recs) and recs[i + 4][0] == P.KQ_LINEAR:
                     q = recs[i + 4][1]
-                    if q[3] == d[3] and lit(q[5]) == 0 and lit(q[6]) == lit(mix[4]):
+                    qt = lit(q[5])
+                    inj_ok = qt == 0 or (q8_ok and dt == 100 and qt == 100)
+                    if q[3] == d[3] and inj_ok and lit(q[6]) == lit(mix[4]):
                         inj = q
                         n = 5
                 tt, hc, hid, lr = lit(d[8]), lit(mix[4]), lit(mix[5]), lit(d[6])
                 part = np.zeros(hc * tt * (lr + hc), np.float32)
                 nul = (P.T_INT, 0)
-                out.append((P.HC_PRE, [d[3], d[4], u[4], inj[4] if inj else nul, mix[2],
-                                       inj[9] if inj else nul, prog._enc(part), d[8], mix[4], mix[5],
-                                       d[6], act[3]]))
+                wf = (1 if dt == 100 else 0) | (2 if inj is not None and lit(inj[5]) == 100 else 0)
+                ops = [d[3], d[4], u[4], inj[4] if inj else nul, mix[2],
+                       inj[9] if inj else nul, prog._enc(part), d[8], mix[4], mix[5],
+                       d[6], act[3]]
+                if wf:
+                    ops.append((P.T_INT, wf))
+                out.append((P.HC_PRE, ops))
                 i += n
                 continue
         out.append(recs[i])
@@ -1674,7 +1683,7 @@ class QwenGPU(WarmPool, ProgramLRU):
         lay = [hc.layers[r]["layer"] for r in idx]
         hc.score_group(idx, sel[lay, :rows].transpose(1, 0, 2))
 
-    def _moe_split(self, prog, i, h, idx, val, slog, out, cold=None, side=None):
+    def _moe_split(self, prog, i, h, idx, val, slog, out, cold=None, side=None, spec=None):
         """The hot experts and the shared expert on the GPU, the cold experts
         on the CPU at the same time (a step, or a group that does not copy
         the experts). cold (a step): the cold list whose selection part (for
@@ -1730,9 +1739,16 @@ class QwenGPU(WarmPool, ProgramLRU):
             ip = self._buf("ip", lambda: pinned((t, k), np.int32, free=True))
         if FLAGS:
             # The flag form (backends/cuda/csrc, GP_SIGNAL): no boundary record, so a
-            # step is one graph. The flags of each layer are its own.
-            fl = pinned((2,), np.int64, free=True)
-            prog.keep.append(fl)
+            # step is one graph. The flags of each layer are its own (kept in prog._fls so
+            # layer i's speculative prefetch can watch layer i + 1's signal flag).
+            fls = getattr(prog, "_fls", None)
+            if fls is None:
+                fls = prog._fls = {}
+            fl = fls.get(i)
+            if fl is None:
+                fl = fls[i] = pinned((2,), np.int64, free=True)
+                fl[:] = 0
+                prog.keep.append(fl)
             prog.emit(P.SIGNAL, fl[0:1], prog.slot("seq"), h, hp, hp.nbytes, cold_val, vp,
                       vp.nbytes, cold, ip, ip.nbytes)
         else:
@@ -1793,11 +1809,24 @@ class QwenGPU(WarmPool, ProgramLRU):
             mats1 = cops.kq_moe_mats(*((m1[n], m.type) for n, m in
                                        zip(("gate_proj", "up_proj", "down_proj"), st["mats"])), None)
             cc.keep.append(mats1)
+        inline_spec = None
+        spec_inv = 0
+        if (spec is not None and FLAGS and self.parts is not None and t <= 4):
+            spec_inv = 16384
+            if (spec[0] is not None and len(spec) == 4 and spec[3]
+                    and i + 1 in self.parts.pm and i + 1 in self.stores):
+                fl_next = fls.get(i + 1)
+                if fl_next is None:
+                    fl_next = fls[i + 1] = pinned((2,), np.int64, free=True)
+                    fl_next[:] = 0
+                    prog.keep.append(fl_next)
+                inline_spec = (i + 1, spec[0], self.stores[i + 1]["slots"], fl, fl_next[0:1])
         if self.parts is not None and i in self.parts.desc:
             # the parts (reclank/runtime/moe_parts.py): GP_RUN_PARTS of a
             # GP_KQ_MOE_PART for each node, on the float rows hp
             cpu = self.parts.program(i, t, k, hp, ip, vp, host_out, ip[k:] if t == 1 else None,
-                                     (32 if self.moe_x16 else 0) | rflag | self.moe_act, self._buf("parts_bufs", dict))
+                                     (32 if self.moe_x16 else 0) | rflag | self.moe_act | spec_inv,
+                                     self._buf("parts_bufs", dict), inline_spec=inline_spec)
         else:
             cip, cvp = ip, vp
             if xdev is not None:
@@ -1822,9 +1851,29 @@ class QwenGPU(WarmPool, ProgramLRU):
             cc.keep.append(mats)
             cpu = cc.finish()
         prog.cpu_progs.append(cpu)
+        def emit_spec(seq):
+            if (spec is None or spec[0] is None or inline_spec is not None or not FLAGS
+                    or self.parts is None or t > 4
+                    or i + 1 not in self.parts.pm or i + 1 not in self.stores):
+                return
+            fl_next = fls.get(i + 1)
+            if fl_next is None:
+                fl_next = fls[i + 1] = pinned((2,), np.int64, free=True)
+                fl_next[:] = 0
+                prog.keep.append(fl_next)
+            gate_next, hp_spec, trig_fl = spec[:3]
+            cur_fl = fl[1:2] if trig_fl is None else trig_fl
+            sp = self.parts.program_spec(i + 1, k, hp if hp_spec is None else hp_spec, gate_next, None,
+                                         self.stores[i + 1]["slots"], cur_fl, fl_next[0:1], t=t)
+            prog.cpu_progs.append(sp)
+            sfl = pinned((1,), np.int64, free=True)
+            sfl[:] = 0
+            prog.keep.append(sfl)
+            prog.emit(P.CPU_TASK, sp.buf, cur_fl, sfl, seq)
         if rows:
             seq = prog.slot("seq")
             prog.emit(P.CPU_TASK, cpu.buf, fl[0:1], fl[1:2], seq)
+            emit_spec(seq)
             prog.emit(P.AWAIT, fl[1:2], seq, None, None, 0, cold[k:k + 1] if t == 1 else 0)
             # (operand 12: the experts are not the contract's, so the combine weighs their rows:
             # FP4-Local's MTP layer from the BF12 file, fp4local_st.attach_mtp)
@@ -1838,6 +1887,7 @@ class QwenGPU(WarmPool, ProgramLRU):
             # waits for it, unless no expert of the step is cold (cold[k]).
             seq = prog.slot("seq")
             prog.emit(P.CPU_TASK, cpu.buf, fl[0:1], fl[1:2], seq)
+            emit_spec(seq)
             prog.emit(P.AWAIT, fl[1:2], seq, host_out, part, part.nbytes,
                       cold[k:k + 1] if t == 1 else 0)
         else:
@@ -2077,8 +2127,9 @@ class QwenGPU(WarmPool, ProgramLRU):
         xs, xm = self._buf("xs", lambda: z(t, hidden // 32)), self._buf("xm", lambda: z(t, hidden // 16))
         if q16:
             cc.emit(P.DQ16, hqp, hp, t * hidden)
-        # only the rows with an expert of the CPU (cidx >= 0)
-        cc.emit(P.KQ_QUANT, hp, t, hidden, xq, xs, xm, cidx, k)
+        # only the rows with an expert of the CPU (cidx >= 0); BF12 experts read float32 hp directly
+        if not all(m.type == 57 for m in st["mats"]):
+            cc.emit(P.KQ_QUANT, hp, t, hidden, xq, xs, xm, cidx, k)
         mats = cops.kq_moe_mats(*(m.c() for m in st["mats"]), None)
         # pinned: its copy to the GPU (TO_DEV, after the CPU experts) is on the
         # path of each layer; from pageable memory it ran at 1.8 GB/s, 12 ms of

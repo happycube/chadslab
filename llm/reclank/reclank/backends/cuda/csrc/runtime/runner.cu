@@ -1968,39 +1968,57 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
             int hg = rep == 12 ? 2 : (rep == 8 ? 1 : 0);
             int64_t form = hlit(r, 15, &bad);
             int tcq = qsa_tc_on();
+            static int qsa_i16_tc = -1;
+            if (qsa_i16_tc < 0) {
+                const char *v = getenv("RECLANK_GPU_QSA_I16_TC");
+                qsa_i16_tc = v == NULL || atoi(v) != 0;
+            }
+            const bool qsa_form_tc = form == 1 || form == 4 || (qsa_i16_tc && (form == 0 || form == 2));
             if (hlit(r, 9, &bad) != 256 || hg == 0 || nq % nk != 0) {
                 bad = 1;
-            } else if (tcq && (form == 1 || form == 4) && rep <= 16 && hlit(r, 14, &bad) == 0 &&
-                       dense_tc_on()) {
-                /* every query sees all the positions (k_attn_dense_tc) */
-                static int dattr = 0;
-                if (!dattr) {
-                    cudaFuncSetAttribute(k_attn_dense_tc<1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         (int)QD_SMEM);
-                    cudaFuncSetAttribute(k_attn_dense_tc<0>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         (int)QD_SMEM);
-                    dattr = 1;
-                }
-                dim3 grid((unsigned)cdiv(hlit(r, 10, &bad), QD_W), (unsigned)nk);
-                if (tcq == 2) {
-                    k_attn_dense_tc<0><<<grid, 32 * QD_W, QD_SMEM, s>>>(dr, denv);
-                } else {
-                    k_attn_dense_tc<1><<<grid, 32 * QD_W, QD_SMEM, s>>>(dr, denv);
-                }
-            } else if (tcq && (form == 1 || form == 4) && rep <= 16) {
-                static int attr = 0;
+            } else if (tcq && qsa_form_tc && rep <= 16) {
+                static int attr = 0, dattr = 0;
+                const size_t qtsm = rep <= 8 ? ((size_t)(2 * 8 + 4 * 16) * QT_LD * 2) : QT_SMEM;
                 if (attr != gg_epoch) {
-                    cudaFuncSetAttribute(k_attn_qsa_tc<1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         (int)QT_SMEM);
-                    cudaFuncSetAttribute(k_attn_qsa_tc<0>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         (int)QT_SMEM);
+                    cudaFuncSetAttribute(k_attn_qsa_tc<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QT_SMEM);
+                    cudaFuncSetAttribute(k_attn_qsa_tc<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QT_SMEM);
+                    cudaFuncSetAttribute(k_attn_qsa_tc<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QT_SMEM);
+                    cudaFuncSetAttribute(k_attn_qsa_tc<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QT_SMEM);
+                    cudaFuncSetAttribute(k_attn_qsa_tc<1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    cudaFuncSetAttribute(k_attn_qsa_tc<0>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    cudaFuncSetAttribute(k_attn_qsa_tc<3>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    cudaFuncSetAttribute(k_attn_qsa_tc<2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                     attr = gg_epoch;
                 }
-                dim3 grid((unsigned)hlit(r, 10, &bad), (unsigned)nk);
-                if (tcq == 2) {
-                    k_attn_qsa_tc<0><<<grid, 128, QT_SMEM, s>>>(dr, denv);
-                } else {
-                    k_attn_qsa_tc<1><<<grid, 128, QT_SMEM, s>>>(dr, denv);
+                const int d_on = dense_tc_on();
+                if (d_on) {
+                    if (dattr != gg_epoch) {
+                        cudaFuncSetAttribute(k_attn_dense_tc<1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int)QD_SMEM);
+                        cudaFuncSetAttribute(k_attn_dense_tc<0>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int)QD_SMEM);
+                        dattr = gg_epoch;
+                    }
+                    dim3 dgrid((unsigned)cdiv(hlit(r, 10, &bad), QD_W), (unsigned)nk);
+                    if (tcq == 2) {
+                        k_attn_dense_tc<0><<<dgrid, 32 * QD_W, QD_SMEM, s>>>(dr, denv);
+                    } else {
+                        k_attn_dense_tc<1><<<dgrid, 32 * QD_W, QD_SMEM, s>>>(dr, denv);
+                    }
+                }
+                if (hlit(r, 14, &bad) > 0 || !d_on) {
+                    dim3 grid((unsigned)hlit(r, 10, &bad), (unsigned)nk);
+                    if (d_on) {
+                        if (tcq == 2) {
+                            k_attn_qsa_tc<2><<<grid, 128, qtsm, s>>>(dr, denv);
+                        } else {
+                            k_attn_qsa_tc<3><<<grid, 128, qtsm, s>>>(dr, denv);
+                        }
+                    } else if (tcq == 2) {
+                        k_attn_qsa_tc<0><<<grid, 128, qtsm, s>>>(dr, denv);
+                    } else {
+                        k_attn_qsa_tc<1><<<grid, 128, qtsm, s>>>(dr, denv);
+                    }
                 }
             } else if (hg == 2) {
                 k_attn_qsa_mt<6><<<dim3((unsigned)hlit(r, 10, &bad), (unsigned)(nk * hg)), 128, 0, s>>>(
@@ -2806,14 +2824,20 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
                 gg_skip = nx;
                 break;
             }
-            int ft = t <= KQ_G8;
+            int ft = t <= KQ_G8, all_q8r = 1;
             for (int m = 0; m < hlit(r, 3, &bad); ++m) {
-                ft &= kq_ft_type((int)hlit(r, 5 + 4 * m, &bad));
+                int ty = (int)hlit(r, 5 + 4 * m, &bad);
+                ft &= kq_ft_type(ty);
+                all_q8r &= (ty == KQ_Q8_R);
             }
             if (ft) {
-                /* each matrix of its own type (k_kq_ft): a launch for each */
-                for (int m = 0; m < hlit(r, 3, &bad); ++m) {
-                    kq_ft_launch((int)hlit(r, 5 + 4 * m, &bad), t, hlit(r, 6 + 4 * m, &bad), s, dr, denv, g->kqx, xs, m);
+                if (all_q8r && hlit(r, 3, &bad) > 1 && kq_multi_q8r_on()) {
+                    kq_multi_q8r_launch(t, rows, s, dr, denv, g->kqx, xs);
+                } else {
+                    /* each matrix of its own type (k_kq_ft): a launch for each */
+                    for (int m = 0; m < hlit(r, 3, &bad); ++m) {
+                        kq_ft_launch((int)hlit(r, 5 + 4 * m, &bad), t, hlit(r, 6 + 4 * m, &bad), s, dr, denv, g->kqx, xs, m);
+                    }
                 }
                 break;
             }
@@ -2838,16 +2862,21 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
                 k_kq_multi_i8<0><<<gr, 32 * KQ_RPB, 0, s>>>(dr, denv, g->kqx, xs);
             }
         } else {
-            int anybf = 0, rest = 0;
+            int anybf = 0, rest = 0, all_f32 = 1;
             int64_t btb[3] = {0, 0, 0};     /* the blocks of k_kq_bf12_tc of each class */
             for (int m = 0; m < hlit(r, 3, &bad); ++m) {
                 int ty = (int)hlit(r, 5 + 4 * m, &bad), rm = (int)hlit(r, 6 + 4 * m, &bad);
+                all_f32 &= (ty == KQ_F32);
                 if (bt_on() && t <= 8 && bt_shape(ty, rm, (int)cols)) {
                     btb[bt_cls(rm, (int)cols)] += cdiv(rm, 16);
                 } else {
                     rest = 1;
                     anybf |= kq_bf_type(ty);
                 }
+            }
+            if (all_f32 && t <= 4 && cols % 16 == 0 && kq_multi_f32_on()) {
+                kq_multi_f32_launch(t, rows, s, dr, denv);
+                break;
             }
             int skip = btb[0] + btb[1] + btb[2] > 0;
             /* the KQ_BF12 matrices of bt_shape on the tensor cores */
@@ -2979,6 +3008,59 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
          * the rows of a window, gpu35 _pair_rows): each window's gate and up, act, down, and its pairs
          * added to the tokens' rows (k_qmoe_sum w0), as the MUL1 experts above. */
         const int64_t Wn = qmoe_win(P, (int)hlit(r, 11, &bad), (int)hlit(r, 12, &bad), has_shared);
+        extern int bf12_moe_tc_on(void);
+        extern void qmoe_bf12_tc_launch(int dn, const gp_rec *dr, const int64_t *denv, unsigned nblocks,
+                                        unsigned tiles, int w0, int wn, int x1,
+                                        const uint16_t *xh, const uint16_t *xl, cudaStream_t s);
+        extern void qmoe_act_to_bf16_launch(const gp_rec *dr, const int64_t *denv, int w0, int wn,
+                                            size_t na, uint16_t *y, uint16_t *ylo, cudaStream_t s);
+        const int gtype_m = (int)hlit(r, 11, &bad), dtype_m = (int)hlit(r, 12, &bad);
+        if (bf12_moe_tc_on() && g->tc && gtype_m == KQ_BF12 && dtype_m == KQ_BF12 &&
+            (!has_shared || stype == KQ_BF12) && hidden % 128 == 0 && inner % 128 == 0) {
+            const int x1 = g->x1 || bf16_tc_on() == 8;
+            const int64_t Wstep = Wn < P ? Wn : P;
+            const int win = Wn < P ? (int)Wn : 0;
+            const size_t nh = (size_t)t * hidden, na = (size_t)Wstep * inner;
+            const size_t mult = x1 ? 1u : 2u;
+            const int split_xh = g->xh != NULL && mult * (nh + na) <= g->xh_n;
+            const int pre_x = g->xh != NULL && mult * (nh > na ? nh : na) <= g->xh_n;
+            const float *hx = (const float *)(intptr_t)hi(r, g->henv, 0);
+            if (Wn < P && qmoe_sort_par_on() && (E + 2) * 8 <= 48 * 1024) {
+                k_qmoe_place<<<(unsigned)E, 1024, 0, s>>>(dr, denv);
+            }
+            uint16_t *xh16 = (uint16_t *)g->xh;
+            const uint16_t *gh = NULL, *gl = NULL;
+            if (split_xh) {
+                uint16_t *lo_h = x1 ? NULL : xh16 + nh;
+                k_to_bf16<<<(unsigned)cdiv(nh, 256), 256, 0, s>>>(hx, (size_t)hidden, NULL, xh16,
+                                                                  (int)t, (int)hidden, lo_h);
+                gh = xh16;
+                gl = lo_h;
+            }
+            uint16_t *ah16 = split_xh ? xh16 + mult * nh : xh16;
+            for (int64_t w0 = 0; w0 < P; w0 += Wstep) {
+                const int o = (int)w0;
+                const uint16_t *dh = NULL, *dl = NULL;
+                if (pre_x && !split_xh) {
+                    uint16_t *lo_h = x1 ? NULL : xh16 + nh;
+                    k_to_bf16<<<(unsigned)cdiv(nh, 256), 256, 0, s>>>(hx, (size_t)hidden, NULL, xh16,
+                                                                      (int)t, (int)hidden, lo_h);
+                    gh = xh16;
+                    gl = lo_h;
+                }
+                qmoe_bf12_tc_launch(0, dr, denv, (unsigned)(2 * inner / 128), tiles, o, win, x1, gh, gl, s);
+                k_qmoe_act<<<(unsigned)cdiv(Wstep * inner, T), T, 0, s>>>(dr, denv, gg_moe_rot & ~4, o, win);
+                if (pre_x) {
+                    uint16_t *lo_a = x1 ? NULL : ah16 + na;
+                    qmoe_act_to_bf16_launch(dr, denv, o, win, na, ah16, lo_a, s);
+                    dh = ah16;
+                    dl = lo_a;
+                }
+                qmoe_bf12_tc_launch(1, dr, denv, (unsigned)(hidden / 128), tiles, o, win, x1, dh, dl, s);
+                k_qmoe_sum<<<dim3((unsigned)cdiv(hidden, T), (unsigned)t), T, 0, s>>>(dr, denv, o, win);
+            }
+            break;
+        }
         if (Wn < P && !(kt_on() && !moe_f32_on() && g->tc && fg >= 0 && fd >= 0 && hidden % KT_K == 0 &&
                         inner % KT_K == 0 && (size_t)(t * hidden) <= g->kqx_n &&
                         (size_t)(Wn * inner) <= g->kqx_n)) {
@@ -3207,12 +3289,17 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
         /* the input of a block from the normed streams (k_hc_pre_down, k_hc_pre_up) */
         int64_t t = hlit(r, 7, &bad), hc = hlit(r, 8, &bad), hid = hlit(r, 9, &bad), lr = hlit(r, 10, &bad);
         int64_t rows = lr + (hi(r, g->henv, 3) != 0 ? hc : 0);
+        int wf = r->tag[12] != GP_T_NONE ? (int)hlit(r, 12, &bad) : 0;
         if (bad || t > HC_PRE_T || hid % 512 != 0 || lr % 32 != 0 || t * hid * 4 > 48 * 1024) {
             bad = 1;
             break;
         }
-        k_hc_pre_down<<<dim3((unsigned)cdiv(rows, 8), (unsigned)hc), 256, (size_t)(t * hid * 4), s>>>(dr, denv);
-        k_hc_pre_up<<<(unsigned)cdiv(hid, 8), 256, (size_t)(t * lr * 4), s>>>(dr, denv);
+        if (wf & 1) {
+            hc_pre_q8_launch(dr, denv, t, hc, hid, lr, rows, (wf & 2) != 0, s);
+        } else {
+            k_hc_pre_down<<<dim3((unsigned)cdiv(rows, 8), (unsigned)hc), 256, (size_t)(t * hid * 4), s>>>(dr, denv);
+            k_hc_pre_up<<<(unsigned)cdiv(hid, lr <= 256 ? 16 : 8), 256, (size_t)(t * lr * 4), s>>>(dr, denv);
+        }
         break;
     }
     case GP_HC_ACT: {
@@ -4886,6 +4973,27 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
         }
         const int kx = kqh_x_mode(), gt = (int)hlit(r, 14, &bad), dt = (int)hlit(r, 15, &bad);
         const int st = (int)hlit(r, 20, &bad);
+        const int has_sh_q6 = hi(r, g->henv, 17) != 0;
+        if (kqh_q6k_on() && r->tag[22] == GP_T_NONE && t <= 4 && gt == KQ_Q6_K && dt == KQ_Q6_K &&
+            (!has_sh_q6 || st == KQ_Q8_R || st == KQ_Q6_K) && hidden % 256 == 0 && inner % 256 == 0 &&
+            !(gg_moe_rot & 1)) {
+            if (kqh_q6k_i8_on() && i8x_on() && gg_caps.dp4a &&
+                (size_t)t * hidden <= g->kqx_n && (size_t)pairs * inner <= g->kqx_n) {
+                const float *xs = (const float *)(g->kqx + g->kqx_n);
+                const float *hx = (const float *)(intptr_t)hi(r, g->henv, 0);
+                const float *ax = (const float *)(intptr_t)hi(r, g->henv, 8);
+                kt_quant(g, hx, (size_t)t * hidden);
+                kqh_q6k_i8_gu_launch(dr, denv, g->kqx, xs, t, tk, inner, has_sh_q6, gg_moe_rot & ~4, s);
+                kt_quant(g, ax, (size_t)pairs * inner);
+                kqh_q6k_i8_dn_launch(dr, denv, g->kqx, xs, t, tk, hidden, has_sh_q6, s);
+            } else {
+                kqh_q6k_launch(dr, denv, t, tk, inner, hidden, has_sh_q6, gg_moe_rot & ~4, s);
+            }
+            if (hi(r, g->henv, 10) != 0) {
+                k_kqh_sum<<<dim3((unsigned)cdiv(hidden, T), t), T, 0, s>>>(dr, denv);
+            }
+            break;
+        }
         if (kx > 0 && r->tag[22] == GP_T_NONE && hidden % 32 == 0 && inner % 32 == 0 &&
             (size_t)t * hidden <= g->kqx_n && (size_t)pairs * inner <= g->kqx_n &&
             (kx == 2 ? g->kqx_lo && kq_x2_type(gt) && kq_x2_type(dt)    /* (a shared expert of another type: kq_row on float32 x) */
@@ -4941,6 +5049,17 @@ static int gg_launch_rec(const gg_prog *g, const gp_rec *r, const gp_rec *dr, co
         const int kkg = r->tag[22] == GP_T_NONE && kqh_k_ok(gt, (int)hidden);
         const int kkd = r->tag[22] == GP_T_NONE && kqh_k_ok(dt, (int)inner);
         const int has_sh = hi(r, g->henv, 17) != 0;
+        extern int kqh_bf12_on(void);
+        extern void kqh_bf12_launch(const gp_rec *dr, const int64_t *denv, unsigned t, unsigned tk,
+                                    int64_t inner, int64_t hidden, int has_sh, int rot, cudaStream_t s);
+        if (kqh_bf12_on() && r->tag[22] == GP_T_NONE && gt == KQ_BF12 && dt == KQ_BF12 &&
+            (!has_sh || st == KQ_BF12) && hidden % 32 == 0 && inner % 32 == 0 && !(gg_moe_rot & 1)) {
+            kqh_bf12_launch(dr, denv, t, tk, inner, hidden, has_sh, gg_moe_rot & ~4, s);
+            if (hi(r, g->henv, 10) != 0) {
+                k_kqh_sum<<<dim3((unsigned)cdiv(hidden, T), t), T, 0, s>>>(dr, denv);
+            }
+            break;
+        }
         if ((gg_moe_rot & 16) && ink_nvx_on() && gt == KQ_MXF8 && dt == KQ_MXF8 && !has_sh && r->tag[22] == GP_T_NONE &&
             hidden % 32 == 0 && inner % 32 == 0 && !(gg_moe_rot & 1)) {
             /* Inkling's MXFP8 experts (k_ink_mxf8: 4 rows a warp, x in bfloat16 once): no shared expert */

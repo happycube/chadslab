@@ -158,7 +158,24 @@ MODELS = [
           args="--model {d} --ctx 262144 --mmproj {d} --mmproj-gpu lend", gpu_args="--backend cuda",
           keeper=True,
           notes=["start the weightkeeper first: python scripts/weightkeeper.py {d}"]),
-    Model("qwen4-35b", "Qwen4-35B-A3B (BF16 checkpoint, run in BF12)", "chat",
+    Model("qwen4-35b", "Qwen4-35B-A3B (UD-Q6_K_XL)", "chat",
+          "unsloth/Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-GGUF", 53.11, "Apache-2.0",
+          files=["UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+                 "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+                 "mmproj-BF16.gguf"],
+          gpu=Need(56, 22, "measured on a 24 GB card: 52.2 GB split GGUF (Q8_0 dense/shared/head/MTP, "
+                   "26.4 GB Q6_K routed experts, 21.8 GB Q8_0 PLE table read in place); on 24 GB VRAM "
+                   "holds dense, int16 cache, and hot experts (71/256 at 262K ctx, 167/256 at 4K)"),
+          cpu=Need(58, 0, "the 52.2 GB split GGUF and the cache", est=True),
+          args="--model {d}/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf --ctx 262144 "
+               "--mmproj {d}/mmproj-BF16.gguf",
+          gpu_args="--backend cuda --mtp 1", cpu_args="--backend cpu",
+          notes=["default Qwen4-35B-A3B: near-lossless vs BF12 (KL 0.012-0.039, top-5 99.6-100%) and "
+                 "1.4-1.6x faster without a weightkeeper (111 tok/s plain, 122-137 tok/s MTP on a 3090)",
+                 "the chat through the model's Python encoder (models/qwen/encoding4.py); "
+                 "reasoning_effort xhigh, high (the default), low, off",
+                 "BF12 checkpoint variant: ./start.sh qwen4-35b-bf12"]),
+    Model("qwen4-35b-bf12", "Qwen4-35B-A3B (BF16 checkpoint, run in BF12)", "chat",
           "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", 113.65, "Apache-2.0",
           gpu=Need(150, 22, "docs/QWEN4_PLAN.md (the weightkeeper holds the checkpoint in BF12: 70 GB on "
                    "each of two nodes, all the experts on each; on a 24 GB card the dense part, the int16 "

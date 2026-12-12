@@ -4,21 +4,38 @@ __global__ void __launch_bounds__(128) k_attn_qsa_tc(const gp_rec *r, const int6
 {
     PDL_START();
     extern __shared__ __align__(16) __half qtsm[];
-    __half (*qh)[QT_LD] = (__half (*)[QT_LD])qtsm;
-    __half (*ql)[QT_LD] = (__half (*)[QT_LD])(qtsm + 16 * QT_LD);
     __shared__ float wm[4][16], wl[4][16];
     __shared__ float cbs[64];
     if (threadIdx.x < 64) {
         cbs[threadIdx.x] = tq6_cb_d[threadIdx.x];
     }
-    int nq = DI(7), nk = DI(8), maxsel = DI(14), form = DI(15);
+    int nq = DI(7), nk = DI(8), t = DI(10), maxsel = DI(14), form = DI(15);
     int64_t pos = di(r, e, 11);
     int rep = nq / nk;
     int j = blockIdx.x, kv = blockIdx.y;
+    const int32_t *cnt_arr = DP(const int32_t, 13);
+    int cn = cnt_arr[j];
+    if ((Q2 & 2) && maxsel > 0 && cn < 0) {
+        /* If all live queries in this QD_W block are dense, k_attn_dense_tc already handled them. */
+        int b0 = j & ~(QD_W - 1), b1 = min(t, b0 + QD_W);
+        bool all_dense = true;
+        for (int q_ = b0; q_ < b1; ++q_) {
+            if (cnt_arr[q_] >= 0) {
+                all_dense = false;
+                break;
+            }
+        }
+        if (all_dense) {
+            return;
+        }
+    }
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, c = lane % 4;
-    __half (*ks_)[QT_LD] = (__half (*)[QT_LD])(qtsm + (2 + warp) * 16 * QT_LD);
+    const int qrows = rep <= 8 ? 8 : 16;
+    __half (*qh)[QT_LD] = (__half (*)[QT_LD])qtsm;
+    __half (*ql)[QT_LD] = (__half (*)[QT_LD])(qtsm + qrows * QT_LD);
+    __half (*ks_)[QT_LD] = (__half (*)[QT_LD])(qtsm + (2 * qrows + warp * 16) * QT_LD);
     const float *q = DP(const float, 0) + ((size_t)j * nq + (size_t)kv * rep) * 256;
-    for (int i = threadIdx.x; i < 16 * 256; i += blockDim.x) {
+    for (int i = threadIdx.x; i < qrows * 256; i += blockDim.x) {
         int h = i / 256, d = i % 256;
         float v = h < rep ? q[(size_t)h * 256 + d] : 0.f;
         __half hi = __float2half_rn(v);
@@ -26,14 +43,13 @@ __global__ void __launch_bounds__(128) k_attn_qsa_tc(const gp_rec *r, const int6
         ql[h][d] = __float2half_rn(v - __half2float(hi));
     }
     __syncthreads();
-    int cn = DP(const int32_t, 13)[j];
     int n = cn < 0 ? (int)(pos + j + 1) : cn;
     const int32_t *rows = cn < 0 ? NULL : DP(const int32_t, 12) + (size_t)j * maxsel;
     const uint8_t *kb = DP(const uint8_t, 1), *vb = DP(const uint8_t, 3);
     const float *ksc = DP(const float, 2), *vsc = DP(const float, 4);
     size_t rs = (size_t)nk * 256, off = (size_t)kv * 256 + 8 * lane;
     /* rows 16 keys of the warp from x0 (keys past n: 0) to its tile */
-    auto decode = [&](const uint8_t *base, const float *sc, int x0) {
+    auto decode = [&](const uint8_t *base, const float *sc, int x0, bool is16) {
         #pragma unroll
         for (int rr = 0; rr < 16; ++rr) {
             int x = x0 + rr;
@@ -42,6 +58,8 @@ __global__ void __launch_bounds__(128) k_attn_qsa_tc(const gp_rec *r, const int6
                 size_t o = (size_t)(rows ? rows[x] : x) * rs + off;
                 if (form == 4) {
                     tq6x8(base, o, f, cbs);
+                } else if (is16) {
+                    fd_i16x8(*(const uint4 *)((const int16_t *)base + o), f);
                 } else {
                     fd_i8x8(*(const uint2 *)((const int8_t *)base + o), f);
                 }
@@ -69,7 +87,7 @@ __global__ void __launch_bounds__(128) k_attn_qsa_tc(const gp_rec *r, const int6
     }
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;   /* rows g, g + 8 */
     for (int x0 = warp * 16; x0 < n; x0 += 64) {
-        decode(kb, ksc, x0);
+        decode(kb, ksc, x0, form == 0 || form == 2);
         float s[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
         #pragma unroll
         for (int kk = 0; kk < 256; kk += 16) {
@@ -80,16 +98,16 @@ __global__ void __launch_bounds__(128) k_attn_qsa_tc(const gp_rec *r, const int6
                 b[jn][1] = *(const uint32_t *)&ks_[jn * 8 + g][kk + 2 * c + 8];
             }
             a[0] = *(const uint32_t *)&qh[g][kk + 2 * c];
-            a[1] = *(const uint32_t *)&qh[g + 8][kk + 2 * c];
+            a[1] = qrows > 8 ? *(const uint32_t *)&qh[g + 8][kk + 2 * c] : 0u;
             a[2] = *(const uint32_t *)&qh[g][kk + 2 * c + 8];
-            a[3] = *(const uint32_t *)&qh[g + 8][kk + 2 * c + 8];
+            a[3] = qrows > 8 ? *(const uint32_t *)&qh[g + 8][kk + 2 * c + 8] : 0u;
             mma16816(s[0], a, b[0]);
             mma16816(s[1], a, b[1]);
-            if (Q2) {
+            if (Q2 & 1) {
                 a[0] = *(const uint32_t *)&ql[g][kk + 2 * c];
-                a[1] = *(const uint32_t *)&ql[g + 8][kk + 2 * c];
+                a[1] = qrows > 8 ? *(const uint32_t *)&ql[g + 8][kk + 2 * c] : 0u;
                 a[2] = *(const uint32_t *)&ql[g][kk + 2 * c + 8];
-                a[3] = *(const uint32_t *)&ql[g + 8][kk + 2 * c + 8];
+                a[3] = qrows > 8 ? *(const uint32_t *)&ql[g + 8][kk + 2 * c + 8] : 0u;
                 mma16816(s[0], a, b[0]);
                 mma16816(s[1], a, b[1]);
             }
@@ -129,7 +147,7 @@ __global__ void __launch_bounds__(128) k_attn_qsa_tc(const gp_rec *r, const int6
             acc[nt][2] *= a1;
             acc[nt][3] *= a1;
         }
-        decode(vb, vsc, x0);
+        decode(vb, vsc, x0, form == 0);
         uint32_t pa[4] = {pack_h2(p[0][0], p[0][1]), pack_h2(p[0][2], p[0][3]),
                           pack_h2(p[1][0], p[1][1]), pack_h2(p[1][2], p[1][3])};
         /* B = V (16 keys by 256 values): ldmatrix.trans of the rows (lane % 8)
@@ -982,10 +1000,19 @@ __global__ void __launch_bounds__(32 * QD_W) k_attn_dense_tc(const gp_rec *r, co
     if (threadIdx.x < 64) {
         cbs[threadIdx.x] = tq6_cb_d[threadIdx.x];
     }
-    int nq = DI(7), nk = DI(8), t = DI(10), form = DI(15);
+    int nq = DI(7), nk = DI(8), t = DI(10), maxsel = DI(14), form = DI(15);
     int64_t pos = di(r, e, 11);
     int rep = nq / nk, kv = blockIdx.y;
     int j = blockIdx.x * QD_W + warp;
+    if (maxsel > 0) {
+        const int32_t *cnt_arr = DP(const int32_t, 13);
+        int b0 = (int)blockIdx.x * QD_W, b1 = min(t, b0 + QD_W);
+        for (int q_ = b0; q_ < b1; ++q_) {
+            if (cnt_arr[q_] >= 0) {
+                return;
+            }
+        }
+    }
     bool live = j < t;
     /* this warp's query to its planes */
     const float *q = DP(const float, 0) + ((size_t)j * nq + (size_t)kv * rep) * 256;
@@ -1004,7 +1031,7 @@ __global__ void __launch_bounds__(32 * QD_W) k_attn_dense_tc(const gp_rec *r, co
     size_t rs = (size_t)nk * 256;
     /* row tid / 8 of the tile: 8 values at (tid % 8) * 8 + 64 u, u = 0..3 */
     int dr = threadIdx.x / 8, dc = (threadIdx.x % 8) * 8;
-    auto decode = [&](const uint8_t *base, const float *sc, int x0, __half (*tile)[QT_LD]) {
+    auto decode = [&](const uint8_t *base, const float *sc, int x0, __half (*tile)[QT_LD], bool is16) {
         int x = x0 + dr;
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
@@ -1014,6 +1041,8 @@ __global__ void __launch_bounds__(32 * QD_W) k_attn_dense_tc(const gp_rec *r, co
                 size_t o = (size_t)x * rs + (size_t)kv * 256 + d0;
                 if (form == 4) {
                     tq6x8(base, o, f, cbs);
+                } else if (is16) {
+                    fd_i16x8(*(const uint4 *)((const int16_t *)base + o), f);
                 } else {
                     fd_i8x8(*(const uint2 *)((const int8_t *)base + o), f);
                 }
@@ -1042,6 +1071,7 @@ __global__ void __launch_bounds__(32 * QD_W) k_attn_dense_tc(const gp_rec *r, co
      * before the compute of this one (in flight meanwhile; the loads of a
      * tile right before its use left the SM idle, one block of 4 warps) */
     uint2 rk[4], rv[4];
+    uint4 rk16[4], rv16[4];
     float sk[4], sv[4];
     auto fetch = [&](int x0) {
         int x = x0 + dr;
@@ -1049,8 +1079,13 @@ __global__ void __launch_bounds__(32 * QD_W) k_attn_dense_tc(const gp_rec *r, co
         for (int u = 0; u < 4; ++u) {
             size_t o = (size_t)x * rs + (size_t)kv * 256 + dc + 64 * u;
             bool in = x < nmax;
-            rk[u] = in ? *(const uint2 *)((const int8_t *)kb + o) : make_uint2(0u, 0u);
-            rv[u] = in ? *(const uint2 *)((const int8_t *)vb + o) : make_uint2(0u, 0u);
+            if (form == 0) {
+                rk16[u] = in ? *(const uint4 *)((const int16_t *)kb + o) : make_uint4(0u, 0u, 0u, 0u);
+                rv16[u] = in ? *(const uint4 *)((const int16_t *)vb + o) : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                rk[u] = in ? *(const uint2 *)((const int8_t *)kb + o) : make_uint2(0u, 0u);
+                rv[u] = in ? *(const uint2 *)((const int8_t *)vb + o) : make_uint2(0u, 0u);
+            }
             sk[u] = in ? ksc[o / 32] : 0.f;
             sv[u] = in ? vsc[o / 32] : 0.f;
         }
@@ -1059,8 +1094,13 @@ __global__ void __launch_bounds__(32 * QD_W) k_attn_dense_tc(const gp_rec *r, co
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
             float f[8], h[8];
-            fd_i8x8(rk[u], f);
-            fd_i8x8(rv[u], h);
+            if (form == 0) {
+                fd_i16x8(rk16[u], f);
+                fd_i16x8(rv16[u], h);
+            } else {
+                fd_i8x8(rk[u], f);
+                fd_i8x8(rv[u], h);
+            }
             #pragma unroll
             for (int w = 0; w < 8; ++w) {
                 f[w] *= sk[u];
@@ -1072,19 +1112,19 @@ __global__ void __launch_bounds__(32 * QD_W) k_attn_dense_tc(const gp_rec *r, co
                                                         pack_h2(h[4], h[5]), pack_h2(h[6], h[7]));
         }
     };
-    if (form == 1) {
+    if (form == 0 || form == 1) {
         fetch(0);
     }
     for (int x0 = 0; x0 < nmax; x0 += 16) {
-        if (form == 1) {
+        if (form == 0 || form == 1) {
             store();
             __syncthreads();
             if (x0 + 16 < nmax) {
                 fetch(x0 + 16);
             }
         } else {
-            decode(kb, ksc, x0, kt);
-            decode(vb, vsc, x0, vt);
+            decode(kb, ksc, x0, kt, form == 0 || form == 2);
+            decode(vb, vsc, x0, vt, form == 0);
             __syncthreads();
         }
         if (x0 < n) {
@@ -1474,6 +1514,8 @@ template __global__ void k_attn_part_tc<0>(gp_rec const*, long const*, float*);
 template __global__ void k_attn_part_tc<1>(gp_rec const*, long const*, float*);
 template __global__ void k_attn_qsa_tc<0>(gp_rec const*, long const*);
 template __global__ void k_attn_qsa_tc<1>(gp_rec const*, long const*);
+template __global__ void k_attn_qsa_tc<2>(gp_rec const*, long const*);
+template __global__ void k_attn_qsa_tc<3>(gp_rec const*, long const*);
 template __global__ void k_flash_f32h<256, 1, 2>(gp_rec const*, long const*);
 template __global__ void k_flash_f32h<256, 2, 2>(gp_rec const*, long const*);
 template __global__ void k_flash_f32h<256, 4, 2>(gp_rec const*, long const*);

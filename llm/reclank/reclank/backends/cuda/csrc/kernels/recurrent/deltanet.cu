@@ -758,6 +758,722 @@ void kqh_k_launch(const gp_rec *dr, const int64_t *denv, int type, int cols, int
 #undef KQH_K
 }
 
+/* ---------- dedicated KQ_BF12 hot-MoE kernels (GP_KQ_HOT_MOE) ----------
+ * Specialized for KQ_BF12 routed + shared experts with __launch_bounds__,
+ * fused gate+up+moe_act (eliminating k_kqh_act and intermediate gu traffic),
+ * and multi-token weight reuse for the shared expert (NT = 1, 2, 4).
+ * RECLANK_GPU_KQH_BF12=0 falls back to generic k_kqh_gu / k_kqh_dn. */
+int kqh_bf12_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_KQH_BF12");
+        on = v == NULL || atoi(v) != 0;
+    }
+    return on;
+}
+
+static __device__ __forceinline__ float kqh_bf12_wsum(float v)
+{
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+    }
+    return v;
+}
+
+/* Fused gate+up+moe_act for KQ_BF12 routed pairs (blockIdx.y < tk) AND shared expert
+ * (blockIdx.y == tk, processing all NT tokens in one weight pass) in a single launch.
+ * 2 warps (64 threads) per block gives 256 blocks/expert at inner=512 to saturate all SMs. */
+template <int NT>
+__global__ void __launch_bounds__(64, NT == 1 ? 16 : 4)
+k_kqh_bf12_gu_all(const gp_rec *r, const int64_t *e, int rot)
+{
+    PDL_START();
+    int j = blockIdx.y;
+    int row = blockIdx.x * 2 + threadIdx.x / 32;
+    int inner = DI(12), hidden = DI(13), k = DI(11), t = DI(16), tk = t * k;
+    if (row >= inner) {
+        return;
+    }
+    size_t rb = kq_row_bytes(KQ_BF12, hidden);
+    if (j < tk) {
+        int slot = kqh_slot(r, e, j);
+        if (slot < 0) {
+            return;
+        }
+        const uint8_t *wg = kqh_wslot(r, e, slot, 0, (size_t)inner * rb) + (size_t)row * rb;
+        const uint8_t *wu = kqh_wslot(r, e, slot, 1, (size_t)inner * rb) + (size_t)row * rb;
+        const float *x = DP(const float, 0) + (size_t)(j / k) * hidden;
+        float sg[1] = {0.f}, su[1] = {0.f};
+        kq_bf12_row<1>(wg, x, hidden, 1, 0, 1, sg);
+        float vg = kqh_bf12_wsum(sg[0]);
+        kq_bf12_row<1>(wu, x, hidden, 1, 0, 1, su);
+        float vu = kqh_bf12_wsum(su[0]);
+        if (threadIdx.x % 32 == 0) {
+            DP(float, 8)[(size_t)j * inner + row] = moe_act(vg, vu, rot);
+        }
+        return;
+    }
+    /* shared expert: t tokens at once */
+    const uint8_t *wg = DP(const uint8_t, 17) + (size_t)row * rb;
+    const uint8_t *wu = DP(const uint8_t, 18) + (size_t)row * rb;
+    const float *x = DP(const float, 0);
+    float sg[NT], su[NT];
+    #pragma unroll
+    for (int q = 0; q < NT; ++q) {
+        sg[q] = 0.f;
+        su[q] = 0.f;
+    }
+    kq_bf12_row<NT>(wg, x, hidden, t, 0, 1, sg);
+    kq_bf12_row<NT>(wu, x, hidden, t, 0, 1, su);
+    #pragma unroll
+    for (int q = 0; q < NT; ++q) {
+        float vg = kqh_bf12_wsum(sg[q]);
+        float vu = kqh_bf12_wsum(su[q]);
+        if (threadIdx.x % 32 == 0 && q < t) {
+            DP(float, 8)[(size_t)(tk + q) * inner + row] = moe_act(vg, vu, rot);
+        }
+    }
+}
+
+/* Down projection for KQ_BF12 routed pairs (blockIdx.y < tk) AND shared expert
+ * (blockIdx.y == tk, processing all NT tokens in one weight pass) in a single launch. */
+template <int NT>
+__global__ void __launch_bounds__(128, NT == 1 ? BF12_MINB : 2)
+k_kqh_bf12_dn_all(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    int j = blockIdx.y;
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    int inner = DI(12), hidden = DI(13), t = DI(16), tk = t * DI(11);
+    if (row >= hidden) {
+        return;
+    }
+    size_t rb = kq_row_bytes(KQ_BF12, inner);
+    if (j < tk) {
+        int slot = kqh_slot(r, e, j);
+        if (slot < 0) {
+            return;
+        }
+        const uint8_t *wd = kqh_wslot(r, e, slot, 2, (size_t)hidden * rb) + (size_t)row * rb;
+        const float *x = DP(const float, 8) + (size_t)j * inner;
+        float sd[1] = {0.f};
+        kq_bf12_row<1>(wd, x, inner, 1, 0, 1, sd);
+        float vd = kqh_bf12_wsum(sd[0]);
+        if (threadIdx.x % 32 == 0) {
+            DP(float, 9)[(size_t)j * hidden + row] = vd;
+        }
+        return;
+    }
+    const uint8_t *wd = DP(const uint8_t, 19) + (size_t)row * rb;
+    const float *x = DP(const float, 8) + (size_t)tk * inner;
+    float sd[NT];
+    #pragma unroll
+    for (int q = 0; q < NT; ++q) {
+        sd[q] = 0.f;
+    }
+    kq_bf12_row<NT>(wd, x, inner, t, 0, 1, sd);
+    #pragma unroll
+    for (int q = 0; q < NT; ++q) {
+        float vd = kqh_bf12_wsum(sd[q]);
+        if (threadIdx.x % 32 == 0 && q < t) {
+            DP(float, 9)[(size_t)(tk + q) * hidden + row] = vd;
+        }
+    }
+}
+
+/* Fallback for t > 4 (e.g. small prompt groups t=8..256): per-pair routed + shared. */
+__global__ void __launch_bounds__(128, BF12_MINB)
+k_kqh_bf12_gu_many(const gp_rec *r, const int64_t *e, int rot)
+{
+    PDL_START();
+    int j = blockIdx.y, slot = kqh_slot(r, e, j);
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    int inner = DI(12), hidden = DI(13), k = DI(11), tk = DI(16) * k;
+    if (slot < 0 || row >= inner) {
+        return;
+    }
+    int shared = j >= tk;
+    size_t rb = kq_row_bytes(KQ_BF12, hidden);
+    const uint8_t *wg = (shared ? DP(const uint8_t, 17) : kqh_wslot(r, e, slot, 0, (size_t)inner * rb)) + (size_t)row * rb;
+    const uint8_t *wu = (shared ? DP(const uint8_t, 18) : kqh_wslot(r, e, slot, 1, (size_t)inner * rb)) + (size_t)row * rb;
+    int tok = shared ? j - tk : j / k;
+    const float *x = DP(const float, 0) + (size_t)tok * hidden;
+    float sg[1] = {0.f}, su[1] = {0.f};
+    kq_bf12_row<1>(wg, x, hidden, 1, 0, 1, sg);
+    float vg = kqh_bf12_wsum(sg[0]);
+    kq_bf12_row<1>(wu, x, hidden, 1, 0, 1, su);
+    float vu = kqh_bf12_wsum(su[0]);
+    if (threadIdx.x % 32 == 0) {
+        DP(float, 8)[(size_t)j * inner + row] = moe_act(vg, vu, rot);
+    }
+}
+
+__global__ void __launch_bounds__(128, BF12_MINB)
+k_kqh_bf12_dn_many(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    int j = blockIdx.y, slot = kqh_slot(r, e, j);
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    int inner = DI(12), hidden = DI(13), tk = DI(16) * DI(11);
+    if (slot < 0 || row >= hidden) {
+        return;
+    }
+    int shared = j >= tk;
+    size_t rb = kq_row_bytes(KQ_BF12, inner);
+    const uint8_t *wd = (shared ? DP(const uint8_t, 19) : kqh_wslot(r, e, slot, 2, (size_t)hidden * rb)) + (size_t)row * rb;
+    const float *x = DP(const float, 8) + (size_t)j * inner;
+    float sd[1] = {0.f};
+    kq_bf12_row<1>(wd, x, inner, 1, 0, 1, sd);
+    float vd = kqh_bf12_wsum(sd[0]);
+    if (threadIdx.x % 32 == 0) {
+        DP(float, 9)[(size_t)j * hidden + row] = vd;
+    }
+}
+
+void kqh_bf12_launch(const gp_rec *dr, const int64_t *denv, unsigned t, unsigned tk,
+                     int64_t inner, int64_t hidden, int has_sh, int rot, cudaStream_t s)
+{
+    unsigned gh = (unsigned)cdiv(hidden, 4);
+    if (t <= 4) {
+        unsigned gi2 = (unsigned)cdiv(inner, 2);
+        unsigned ny = tk + (has_sh ? 1u : 0u);
+        if (t == 1) {
+            k_kqh_bf12_gu_all<1><<<dim3(gi2, ny), 64, 0, s>>>(dr, denv, rot);
+            k_kqh_bf12_dn_all<1><<<dim3(gh, ny), 128, 0, s>>>(dr, denv);
+        } else if (t == 2) {
+            k_kqh_bf12_gu_all<2><<<dim3(gi2, ny), 64, 0, s>>>(dr, denv, rot);
+            k_kqh_bf12_dn_all<2><<<dim3(gh, ny), 128, 0, s>>>(dr, denv);
+        } else {
+            k_kqh_bf12_gu_all<4><<<dim3(gi2, ny), 64, 0, s>>>(dr, denv, rot);
+            k_kqh_bf12_dn_all<4><<<dim3(gh, ny), 128, 0, s>>>(dr, denv);
+        }
+        return;
+    }
+    unsigned gi4 = (unsigned)cdiv(inner, 4);
+    unsigned pairs = tk + (has_sh ? t : 0u);
+    k_kqh_bf12_gu_many<<<dim3(gi4, pairs), 128, 0, s>>>(dr, denv, rot);
+    k_kqh_bf12_dn_many<<<dim3(gh, pairs), 128, 0, s>>>(dr, denv);
+}
+
+/* ---------- dedicated KQ_Q6_K + KQ_Q8_R hot-MoE kernels (GP_KQ_HOT_MOE) ----------
+ * Replaces the 7-launch int16 path (2x kt_quant_x2 + k_kqh_x2c<0/1> + k_kqh_gu/dn_i8 +
+ * k_kqh_act) with 2 launches: fused gate+up+moe_act (routed Q6_K + shared Q8_R/Q6_K)
+ * and down (routed Q6_K + shared Q8_R/Q6_K), reading float32 x directly with shared-x
+ * reuse between gate and up. RECLANK_GPU_KQH_Q6K=0 falls back to the generic path. */
+int kqh_q6k_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_KQH_Q6K");
+        on = v == NULL || atoi(v) != 0;
+    }
+    return on;
+}
+
+static __device__ __forceinline__ void kqh_q6k_row2_f32(const uint8_t *wg, const uint8_t *wu,
+                                                        const float *x, int cols, float *og, float *ou)
+{
+    const int lane = threadIdx.x & 31;
+    float sg = 0.f, su = 0.f;
+    for (int b = 0; b < cols / 256; ++b) {
+        const uint8_t *qlg = wg + (size_t)b * 210, *qhg = qlg + 128;
+        const int8_t *scg = (const int8_t *)(qlg + 192);
+        const uint8_t *qlu = wu + (size_t)b * 210, *qhu = qlu + 128;
+        const int8_t *scu = (const int8_t *)(qlu + 192);
+        float dg = kq_half(qlg + 208), du = kq_half(qlu + 208);
+        float ag = 0.f, au = 0.f;
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const float *xb = x + b * 256 + 128 * n + lane;
+            float x0 = xb[0], x1 = xb[32], x2 = xb[64], x3 = xb[96];
+            int is = 8 * n + (lane >> 4);
+            int a = qlg[64 * n + lane], bq = qlg[64 * n + lane + 32], hq = qhg[32 * n + lane];
+            ag = fmaf((float)((((a & 15) | ((hq & 3) << 4)) - 32) * (int)scg[is + 0]), x0, ag);
+            ag = fmaf((float)((((bq & 15) | (((hq >> 2) & 3) << 4)) - 32) * (int)scg[is + 2]), x1, ag);
+            ag = fmaf((float)((((a >> 4) | (((hq >> 4) & 3) << 4)) - 32) * (int)scg[is + 4]), x2, ag);
+            ag = fmaf((float)((((bq >> 4) | (((hq >> 6) & 3) << 4)) - 32) * (int)scg[is + 6]), x3, ag);
+            int a2 = qlu[64 * n + lane], bq2 = qlu[64 * n + lane + 32], hq2 = qhu[32 * n + lane];
+            au = fmaf((float)((((a2 & 15) | ((hq2 & 3) << 4)) - 32) * (int)scu[is + 0]), x0, au);
+            au = fmaf((float)((((bq2 & 15) | (((hq2 >> 2) & 3) << 4)) - 32) * (int)scu[is + 2]), x1, au);
+            au = fmaf((float)((((a2 >> 4) | (((hq2 >> 4) & 3) << 4)) - 32) * (int)scu[is + 4]), x2, au);
+            au = fmaf((float)((((bq2 >> 4) | (((hq2 >> 6) & 3) << 4)) - 32) * (int)scu[is + 6]), x3, au);
+        }
+        sg = fmaf(dg, ag, sg);
+        su = fmaf(du, au, su);
+    }
+    *og = kqh_bf12_wsum(sg);
+    *ou = kqh_bf12_wsum(su);
+}
+
+static __device__ __forceinline__ float kqh_q6k_row1_f32(const uint8_t *w, const float *x, int cols)
+{
+    const int lane = threadIdx.x & 31;
+    float s = 0.f;
+    for (int b = 0; b < cols / 256; ++b) {
+        const uint8_t *ql = w + (size_t)b * 210, *qh = ql + 128;
+        const int8_t *sc = (const int8_t *)(ql + 192);
+        float d = kq_half(ql + 208);
+        float a0 = 0.f;
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const float *xb = x + b * 256 + 128 * n + lane;
+            int is = 8 * n + (lane >> 4);
+            int a = ql[64 * n + lane], bq = ql[64 * n + lane + 32], hq = qh[32 * n + lane];
+            a0 = fmaf((float)((((a & 15) | ((hq & 3) << 4)) - 32) * (int)sc[is + 0]), xb[0], a0);
+            a0 = fmaf((float)((((bq & 15) | (((hq >> 2) & 3) << 4)) - 32) * (int)sc[is + 2]), xb[32], a0);
+            a0 = fmaf((float)((((a >> 4) | (((hq >> 4) & 3) << 4)) - 32) * (int)sc[is + 4]), xb[64], a0);
+            a0 = fmaf((float)((((bq >> 4) | (((hq >> 6) & 3) << 4)) - 32) * (int)sc[is + 6]), xb[96], a0);
+        }
+        s = fmaf(d, a0, s);
+    }
+    return kqh_bf12_wsum(s);
+}
+
+template <int NT>
+static __device__ __forceinline__ void kqh_q8r_row_nt(const uint8_t *w, const float *x, int cols, int t, float *out)
+{
+    const int lane = threadIdx.x & 31;
+    const __half *ds = (const __half *)(w + cols);
+    float sum[NT];
+    #pragma unroll
+    for (int q = 0; q < NT; ++q) {
+        sum[q] = 0.f;
+    }
+    for (int c = 16 * lane; c < cols; c += 512) {
+        uint4 qv = *(const uint4 *)(w + c);
+        uint32_t qq[4] = {qv.x, qv.y, qv.z, qv.w};
+        float d = __half2float(ds[c >> 5]);
+        #pragma unroll
+        for (int q = 0; q < NT; ++q) {
+            if (q < t) {
+                const float4 *x4 = (const float4 *)(x + (size_t)q * cols + c);
+                float acc = 0.f;
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    float4 xv = x4[u];
+                    uint32_t w4 = qq[u];
+                    acc = fmaf((float)(int8_t)(w4 & 255), xv.x, acc);
+                    acc = fmaf((float)(int8_t)((w4 >> 8) & 255), xv.y, acc);
+                    acc = fmaf((float)(int8_t)((w4 >> 16) & 255), xv.z, acc);
+                    acc = fmaf((float)(int8_t)(w4 >> 24), xv.w, acc);
+                }
+                sum[q] = fmaf(d, acc, sum[q]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int q = 0; q < NT; ++q) {
+        out[q] = kqh_bf12_wsum(sum[q]);
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(64, NT == 1 ? 16 : 4)
+k_kqh_q6k_gu_all(const gp_rec *r, const int64_t *e, int rot)
+{
+    PDL_START();
+    int j = blockIdx.y;
+    int row = blockIdx.x * 2 + threadIdx.x / 32;
+    int inner = DI(12), hidden = DI(13), k = DI(11), t = DI(16), tk = t * k;
+    if (row >= inner) {
+        return;
+    }
+    if (j < tk) {
+        int slot = kqh_slot(r, e, j);
+        if (slot < 0) {
+            return;
+        }
+        size_t rb = kq_row_bytes(KQ_Q6_K, hidden);
+        const uint8_t *wg = kqh_wslot(r, e, slot, 0, (size_t)inner * rb) + (size_t)row * rb;
+        const uint8_t *wu = kqh_wslot(r, e, slot, 1, (size_t)inner * rb) + (size_t)row * rb;
+        const float *x = DP(const float, 0) + (size_t)(j / k) * hidden;
+        float vg, vu;
+        kqh_q6k_row2_f32(wg, wu, x, hidden, &vg, &vu);
+        if ((threadIdx.x & 31) == 0) {
+            DP(float, 8)[(size_t)j * inner + row] = moe_act(vg, vu, rot);
+        }
+        return;
+    }
+    int st = DI(20);
+    size_t rbs = kq_row_bytes(st, hidden);
+    const uint8_t *wg = DP(const uint8_t, 17) + (size_t)row * rbs;
+    const uint8_t *wu = DP(const uint8_t, 18) + (size_t)row * rbs;
+    const float *x = DP(const float, 0);
+    if (st == KQ_Q8_R) {
+        float sg[NT], su[NT];
+        kqh_q8r_row_nt<NT>(wg, x, hidden, t, sg);
+        kqh_q8r_row_nt<NT>(wu, x, hidden, t, su);
+        if ((threadIdx.x & 31) == 0) {
+            #pragma unroll
+            for (int q = 0; q < NT; ++q) {
+                if (q < t) {
+                    DP(float, 8)[(size_t)(tk + q) * inner + row] = moe_act(sg[q], su[q], rot);
+                }
+            }
+        }
+    } else {
+        for (int q = 0; q < t; ++q) {
+            float vg, vu;
+            kqh_q6k_row2_f32(wg, wu, x + (size_t)q * hidden, hidden, &vg, &vu);
+            if ((threadIdx.x & 31) == 0) {
+                DP(float, 8)[(size_t)(tk + q) * inner + row] = moe_act(vg, vu, rot);
+            }
+        }
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(128, NT == 1 ? 8 : 2)
+k_kqh_q6k_dn_all(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    int j = blockIdx.y;
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    int inner = DI(12), hidden = DI(13), t = DI(16), tk = t * DI(11);
+    if (row >= hidden) {
+        return;
+    }
+    if (j < tk) {
+        int slot = kqh_slot(r, e, j);
+        if (slot < 0) {
+            return;
+        }
+        size_t rb = kq_row_bytes(KQ_Q6_K, inner);
+        const uint8_t *wd = kqh_wslot(r, e, slot, 2, (size_t)hidden * rb) + (size_t)row * rb;
+        const float *x = DP(const float, 8) + (size_t)j * inner;
+        float vd = kqh_q6k_row1_f32(wd, x, inner);
+        if ((threadIdx.x & 31) == 0) {
+            DP(float, 9)[(size_t)j * hidden + row] = vd;
+        }
+        return;
+    }
+    int st = DI(20);
+    size_t rbs = kq_row_bytes(st, inner);
+    const uint8_t *wd = DP(const uint8_t, 19) + (size_t)row * rbs;
+    const float *x = DP(const float, 8) + (size_t)tk * inner;
+    if (st == KQ_Q8_R) {
+        float sd[NT];
+        kqh_q8r_row_nt<NT>(wd, x, inner, t, sd);
+        if ((threadIdx.x & 31) == 0) {
+            #pragma unroll
+            for (int q = 0; q < NT; ++q) {
+                if (q < t) {
+                    DP(float, 9)[(size_t)(tk + q) * hidden + row] = sd[q];
+                }
+            }
+        }
+    } else {
+        for (int q = 0; q < t; ++q) {
+            float vd = kqh_q6k_row1_f32(wd, x + (size_t)q * inner, inner);
+            if ((threadIdx.x & 31) == 0) {
+                DP(float, 9)[(size_t)(tk + q) * hidden + row] = vd;
+            }
+        }
+    }
+}
+
+void kqh_q6k_launch(const gp_rec *dr, const int64_t *denv, unsigned t, unsigned tk,
+                    int64_t inner, int64_t hidden, int has_sh, int rot, cudaStream_t s)
+{
+    unsigned gi2 = (unsigned)cdiv(inner, 2);
+    unsigned gh = (unsigned)cdiv(hidden, 4);
+    unsigned ny = tk + (has_sh ? 1u : 0u);
+    if (t == 1) {
+        k_kqh_q6k_gu_all<1><<<dim3(gi2, ny), 64, 0, s>>>(dr, denv, rot);
+        k_kqh_q6k_dn_all<1><<<dim3(gh, ny), 128, 0, s>>>(dr, denv);
+    } else if (t == 2) {
+        k_kqh_q6k_gu_all<2><<<dim3(gi2, ny), 64, 0, s>>>(dr, denv, rot);
+        k_kqh_q6k_dn_all<2><<<dim3(gh, ny), 128, 0, s>>>(dr, denv);
+    } else {
+        k_kqh_q6k_gu_all<4><<<dim3(gi2, ny), 64, 0, s>>>(dr, denv, rot);
+        k_kqh_q6k_dn_all<4><<<dim3(gh, ny), 128, 0, s>>>(dr, denv);
+    }
+}
+
+/* ---------- __dp4a fused Q6_K + Q8_R Hot MoE (RECLANK_GPU_KQH_Q6K_I8=0 to disable) ----------
+ * Uses int8 x (32-element block scale via kt_quant) with __dp4a + __vsub4:
+ *   - gu_i8: 1 warp/row (4 superblocks/step), fuses gate + up + moe_act + shared Q8_R.
+ *   - dn_i8: 16 lanes/row (2 superblocks/step -> 1 unrolled pass for inner=512), 8 rows/block. */
+int kqh_q6k_i8_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_KQH_Q6K_I8");
+        on = v == NULL || atoi(v) != 0;
+    }
+    return on;
+}
+
+static __device__ __forceinline__ float kqh_hsum16(float v)
+{
+    #pragma unroll
+    for (int o = 8; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ void kqh_q6k_row2_i8(const uint8_t *wg, const uint8_t *wu,
+                                                       const int8_t *xq, const float *xs, int cols,
+                                                       float *og, float *ou)
+{
+    const int lane = threadIdx.x & 31;
+    const int hf = lane & 1, u = (lane >> 1) & 1, n = (lane >> 2) & 1, sbk = lane >> 3;
+    const int sh_l = 2 * u, sh_h = 2 * u + 4;
+    const int sc_l = 8 * n + hf + 2 * u, sc_h = sc_l + 4;
+    float sg = 0.f, su = 0.f;
+    for (int b = sbk; b < cols / 256; b += 4) {
+        const int base = b * 256 + 128 * n + 32 * u + 16 * hf;
+        const uint4 xl = *(const uint4 *)(xq + base);
+        const uint4 xh = *(const uint4 *)(xq + base + 64);
+        const uint32_t xlv[4] = {xl.x, xl.y, xl.z, xl.w};
+        const uint32_t xhv[4] = {xh.x, xh.y, xh.z, xh.w};
+        const float sl = xs[base >> 5], sh = xs[(base >> 5) + 2];
+
+        const uint8_t *qlg = wg + (size_t)b * 210;
+        const uint16_t *plg = (const uint16_t *)(qlg + 64 * n + 32 * u + 16 * hf);
+        const uint16_t *phg = (const uint16_t *)(qlg + 128 + 32 * n + 16 * hf);
+        const int8_t *scg = (const int8_t *)(qlg + 192);
+        const float dg = kq_half(qlg + 208);
+        int dlg = 0, dhg = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t lq = (uint32_t)plg[2 * k] | ((uint32_t)plg[2 * k + 1] << 16);
+            uint32_t hq = (uint32_t)phg[2 * k] | ((uint32_t)phg[2 * k + 1] << 16);
+            uint32_t cl = __vsub4((lq & 0x0f0f0f0fu) | (((hq >> sh_l) & 0x03030303u) << 4), 0x20202020u);
+            uint32_t ch = __vsub4(((lq >> 4) & 0x0f0f0f0fu) | (((hq >> sh_h) & 0x03030303u) << 4), 0x20202020u);
+            dlg = rc_dp4a((int)cl, (int)xlv[k], dlg);
+            dhg = rc_dp4a((int)ch, (int)xhv[k], dhg);
+        }
+        sg = fmaf(dg * (float)scg[sc_l] * sl, (float)dlg,
+                  fmaf(dg * (float)scg[sc_h] * sh, (float)dhg, sg));
+
+        const uint8_t *qlu = wu + (size_t)b * 210;
+        const uint16_t *plu = (const uint16_t *)(qlu + 64 * n + 32 * u + 16 * hf);
+        const uint16_t *phu = (const uint16_t *)(qlu + 128 + 32 * n + 16 * hf);
+        const int8_t *scu = (const int8_t *)(qlu + 192);
+        const float du = kq_half(qlu + 208);
+        int dlu = 0, dhu = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t lq = (uint32_t)plu[2 * k] | ((uint32_t)plu[2 * k + 1] << 16);
+            uint32_t hq = (uint32_t)phu[2 * k] | ((uint32_t)phu[2 * k + 1] << 16);
+            uint32_t cl = __vsub4((lq & 0x0f0f0f0fu) | (((hq >> sh_l) & 0x03030303u) << 4), 0x20202020u);
+            uint32_t ch = __vsub4(((lq >> 4) & 0x0f0f0f0fu) | (((hq >> sh_h) & 0x03030303u) << 4), 0x20202020u);
+            dlu = rc_dp4a((int)cl, (int)xlv[k], dlu);
+            dhu = rc_dp4a((int)ch, (int)xhv[k], dhu);
+        }
+        su = fmaf(du * (float)scu[sc_l] * sl, (float)dlu,
+                  fmaf(du * (float)scu[sc_h] * sh, (float)dhu, su));
+    }
+    *og = kqh_bf12_wsum(sg);
+    *ou = kqh_bf12_wsum(su);
+}
+
+static __device__ __forceinline__ float kqh_q6k_row1_i8_half(const uint8_t *w, const int8_t *xq,
+                                                             const float *xs, int cols)
+{
+    const int lane = threadIdx.x & 15;
+    const int hf = lane & 1, u = (lane >> 1) & 1, n = (lane >> 2) & 1, sbk = lane >> 3;
+    const int sh_l = 2 * u, sh_h = 2 * u + 4;
+    const int sc_l = 8 * n + hf + 2 * u, sc_h = sc_l + 4;
+    float s = 0.f;
+    for (int b = sbk; b < cols / 256; b += 2) {
+        const int base = b * 256 + 128 * n + 32 * u + 16 * hf;
+        const uint4 xl = *(const uint4 *)(xq + base);
+        const uint4 xh = *(const uint4 *)(xq + base + 64);
+        const uint32_t xlv[4] = {xl.x, xl.y, xl.z, xl.w};
+        const uint32_t xhv[4] = {xh.x, xh.y, xh.z, xh.w};
+        const float sl = xs[base >> 5], sh = xs[(base >> 5) + 2];
+
+        const uint8_t *ql = w + (size_t)b * 210;
+        const uint16_t *pl = (const uint16_t *)(ql + 64 * n + 32 * u + 16 * hf);
+        const uint16_t *ph = (const uint16_t *)(ql + 128 + 32 * n + 16 * hf);
+        const int8_t *sc = (const int8_t *)(ql + 192);
+        const float d = kq_half(ql + 208);
+        int dl = 0, dh = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t lq = (uint32_t)pl[2 * k] | ((uint32_t)pl[2 * k + 1] << 16);
+            uint32_t hq = (uint32_t)ph[2 * k] | ((uint32_t)ph[2 * k + 1] << 16);
+            uint32_t cl = __vsub4((lq & 0x0f0f0f0fu) | (((hq >> sh_l) & 0x03030303u) << 4), 0x20202020u);
+            uint32_t ch = __vsub4(((lq >> 4) & 0x0f0f0f0fu) | (((hq >> sh_h) & 0x03030303u) << 4), 0x20202020u);
+            dl = rc_dp4a((int)cl, (int)xlv[k], dl);
+            dh = rc_dp4a((int)ch, (int)xhv[k], dh);
+        }
+        s = fmaf(d * (float)sc[sc_l] * sl, (float)dl,
+                 fmaf(d * (float)sc[sc_h] * sh, (float)dh, s));
+    }
+    return kqh_hsum16(s);
+}
+
+template <int NT, bool HALF>
+static __device__ __forceinline__ void kqh_q8r_row_i8_nt(const uint8_t *w, const int8_t *xq,
+                                                         const float *xs, int cols, int t, float *out)
+{
+    const int lane = threadIdx.x & (HALF ? 15 : 31);
+    const int np = cols >> 5;
+    const __half *ds = (const __half *)(w + cols);
+    float sum[NT];
+    #pragma unroll
+    for (int q = 0; q < NT; ++q) {
+        sum[q] = 0.f;
+    }
+    for (int c = 16 * lane; c < cols; c += HALF ? 256 : 512) {
+        const uint4 qw = *(const uint4 *)(w + c);
+        const float dc = __half2float(ds[c >> 5]);
+        #pragma unroll
+        for (int q = 0; q < NT; ++q) {
+            if (q < t) {
+                const uint4 xv = *(const uint4 *)(xq + (size_t)q * cols + c);
+                int si = rc_dp4a((int)qw.x, (int)xv.x, 0);
+                si = rc_dp4a((int)qw.y, (int)xv.y, si);
+                si = rc_dp4a((int)qw.z, (int)xv.z, si);
+                si = rc_dp4a((int)qw.w, (int)xv.w, si);
+                sum[q] = fmaf((float)si, dc * xs[(size_t)q * np + (c >> 5)], sum[q]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int q = 0; q < NT; ++q) {
+        out[q] = HALF ? kqh_hsum16(sum[q]) : kqh_bf12_wsum(sum[q]);
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(128, 8)
+k_kqh_q6k_gu_i8(const gp_rec *r, const int64_t *e, const int8_t *xq, const float *xs, int rot)
+{
+    PDL_START();
+    const int j = blockIdx.y;
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int inner = DI(12), hidden = DI(13), k = DI(11), t = DI(16), tk = t * k;
+    if (row >= inner) {
+        return;
+    }
+    if (j < tk) {
+        const int slot = kqh_slot(r, e, j);
+        if (slot < 0) {
+            return;
+        }
+        const size_t rb = kq_row_bytes(KQ_Q6_K, hidden);
+        const uint8_t *wg = kqh_wslot(r, e, slot, 0, (size_t)inner * rb) + (size_t)row * rb;
+        const uint8_t *wu = kqh_wslot(r, e, slot, 1, (size_t)inner * rb) + (size_t)row * rb;
+        const int tok = j / k;
+        float vg, vu;
+        kqh_q6k_row2_i8(wg, wu, xq + (size_t)tok * hidden, xs + (size_t)tok * (hidden >> 5), hidden, &vg, &vu);
+        if ((threadIdx.x & 31) == 0) {
+            DP(float, 8)[(size_t)j * inner + row] = moe_act(vg, vu, rot);
+        }
+        return;
+    }
+    const int st = DI(20);
+    const size_t rbs = kq_row_bytes(st, hidden);
+    const uint8_t *wg = DP(const uint8_t, 17) + (size_t)row * rbs;
+    const uint8_t *wu = DP(const uint8_t, 18) + (size_t)row * rbs;
+    if (st == KQ_Q8_R) {
+        float sg[NT], su[NT];
+        kqh_q8r_row_i8_nt<NT, false>(wg, xq, xs, hidden, t, sg);
+        kqh_q8r_row_i8_nt<NT, false>(wu, xq, xs, hidden, t, su);
+        if ((threadIdx.x & 31) == 0) {
+            #pragma unroll
+            for (int q = 0; q < NT; ++q) {
+                if (q < t) {
+                    DP(float, 8)[(size_t)(tk + q) * inner + row] = moe_act(sg[q], su[q], rot);
+                }
+            }
+        }
+    } else {
+        for (int q = 0; q < t; ++q) {
+            float vg, vu;
+            kqh_q6k_row2_i8(wg, wu, xq + (size_t)q * hidden, xs + (size_t)q * (hidden >> 5), hidden, &vg, &vu);
+            if ((threadIdx.x & 31) == 0) {
+                DP(float, 8)[(size_t)(tk + q) * inner + row] = moe_act(vg, vu, rot);
+            }
+        }
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(128, 8)
+k_kqh_q6k_dn_i8(const gp_rec *r, const int64_t *e, const int8_t *axq, const float *axs)
+{
+    PDL_START();
+    const int j = blockIdx.y;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 4);
+    const int inner = DI(12), hidden = DI(13), t = DI(16), tk = t * DI(11);
+    if (row >= hidden) {
+        return;
+    }
+    if (j < tk) {
+        const int slot = kqh_slot(r, e, j);
+        if (slot < 0) {
+            return;
+        }
+        const size_t rb = kq_row_bytes(KQ_Q6_K, inner);
+        const uint8_t *wd = kqh_wslot(r, e, slot, 2, (size_t)hidden * rb) + (size_t)row * rb;
+        const float vd = kqh_q6k_row1_i8_half(wd, axq + (size_t)j * inner, axs + (size_t)j * (inner >> 5), inner);
+        if ((threadIdx.x & 15) == 0) {
+            DP(float, 9)[(size_t)j * hidden + row] = vd;
+        }
+        return;
+    }
+    const int st = DI(20);
+    const size_t rbs = kq_row_bytes(st, inner);
+    const uint8_t *wd = DP(const uint8_t, 19) + (size_t)row * rbs;
+    const int8_t *axq_s = axq + (size_t)tk * inner;
+    const float *axs_s = axs + (size_t)tk * (inner >> 5);
+    if (st == KQ_Q8_R) {
+        float sd[NT];
+        kqh_q8r_row_i8_nt<NT, true>(wd, axq_s, axs_s, inner, t, sd);
+        if ((threadIdx.x & 15) == 0) {
+            #pragma unroll
+            for (int q = 0; q < NT; ++q) {
+                if (q < t) {
+                    DP(float, 9)[(size_t)(tk + q) * hidden + row] = sd[q];
+                }
+            }
+        }
+    } else {
+        for (int q = 0; q < t; ++q) {
+            const float vd = kqh_q6k_row1_i8_half(wd, axq_s + (size_t)q * inner, axs_s + (size_t)q * (inner >> 5), inner);
+            if ((threadIdx.x & 15) == 0) {
+                DP(float, 9)[(size_t)(tk + q) * hidden + row] = vd;
+            }
+        }
+    }
+}
+
+void kqh_q6k_i8_gu_launch(const gp_rec *dr, const int64_t *denv, const int8_t *xq, const float *xs,
+                          unsigned t, unsigned tk, int64_t inner, int has_sh, int rot, cudaStream_t s)
+{
+    unsigned gi4 = (unsigned)cdiv(inner, 4);
+    unsigned ny = tk + (has_sh ? 1u : 0u);
+    if (t == 1) {
+        k_kqh_q6k_gu_i8<1><<<dim3(gi4, ny), 128, 0, s>>>(dr, denv, xq, xs, rot);
+    } else if (t == 2) {
+        k_kqh_q6k_gu_i8<2><<<dim3(gi4, ny), 128, 0, s>>>(dr, denv, xq, xs, rot);
+    } else {
+        k_kqh_q6k_gu_i8<4><<<dim3(gi4, ny), 128, 0, s>>>(dr, denv, xq, xs, rot);
+    }
+}
+
+void kqh_q6k_i8_dn_launch(const gp_rec *dr, const int64_t *denv, const int8_t *axq, const float *axs,
+                          unsigned t, unsigned tk, int64_t hidden, int has_sh, cudaStream_t s)
+{
+    unsigned gh8 = (unsigned)cdiv(hidden, 8);
+    unsigned ny = tk + (has_sh ? 1u : 0u);
+    if (t == 1) {
+        k_kqh_q6k_dn_i8<1><<<dim3(gh8, ny), 128, 0, s>>>(dr, denv, axq, axs);
+    } else if (t == 2) {
+        k_kqh_q6k_dn_i8<2><<<dim3(gh8, ny), 128, 0, s>>>(dr, denv, axq, axs);
+    } else {
+        k_kqh_q6k_dn_i8<4><<<dim3(gh8, ny), 128, 0, s>>>(dr, denv, axq, axs);
+    }
+}
+
 /* The KQ_NVX experts of GP_KQ_HOT_MOE (the pairs j < t top_k): a block of KS
  * warps for each group of 16 rows (blockIdx.x), pair (blockIdx.y), and
  * matrix (blockIdx.z: gate or up; down with dn). Warp w takes the blocks

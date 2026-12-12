@@ -455,6 +455,278 @@ __global__ void __launch_bounds__(256) k_moe_gemm_q4x(const gp_rec *r, const int
     }
 }
 
+/* ---------- BF12 Tensor-Core MoE (GP_KQ_GROUP_MOE on sm_80+) ----------
+ * Tile: 64 pairs (KG_B) x 128 output rows x 32 K-cols (1 BF12 group), double-buffered.
+ * Activations are converted on-the-fly from float32 to two bfloat16 planes (X2=1, ~16-bit
+ * precision matching k_gemm_bf16_tc<1,1>) or one plane (X2=0) in shared memory, while
+ * BF12 weights stream via cp.async and decode in-register with bf12_frag.
+ * Handles both routed experts (ex < E) and shared expert (ex == E), and arbitrary windows.
+ * RECLANK_GPU_BF12_MOE_TC=0 falls back to scalar k_qmoe_gu / k_qmoe_dn. */
+int bf12_moe_tc_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_BF12_MOE_TC");
+        on = v == NULL || atoi(v) != 0;
+    }
+    return gg_caps.tc ? on : 0;
+}
+
+template <int DN, int X2>
+__global__ void __launch_bounds__(256) k_qmoe_bf12_tc(const gp_rec *r, const int64_t *e, int w0, int wn,
+                                                      const uint16_t *xh, const uint16_t *xl)
+{
+    PDL_START();
+    constexpr int QBM = 64, QBN = 128;
+    constexpr size_t W12_B = (size_t)QBN * (BF12_LO + 16 + 4);
+    extern __shared__ __align__(16) uint8_t qbsm[];
+    uint16_t (*as_)[QBM][BHK + 8] = (uint16_t (*)[QBM][BHK + 8])qbsm;
+    uint16_t (*al_)[QBM][BHK + 8] = (uint16_t (*)[QBM][BHK + 8])(qbsm + 2 * QBM * (BHK + 8) * 2);
+    uint8_t *w12s = qbsm + (X2 ? 4 : 2) * QBM * (BHK + 8) * 2;
+    qmoe_w w = qmoe_work(r, e);
+    int tile = blockIdx.y;
+    if (tile >= DP(const int, 18)[0]) {
+        return;
+    }
+    int ex = w.tiles[3 * tile], p0 = w.tiles[3 * tile + 1], n = w.tiles[3 * tile + 2];
+    if (wn > 0) {
+        const int a = p0 > w0 ? p0 : w0, b = p0 + n < w0 + wn ? p0 + n : w0 + wn;
+        if (a >= b) {
+            return;
+        }
+        p0 = a;
+        n = b - a;
+    }
+    int E = DI(5), hidden = DI(6), inner = DI(7);
+    int rows, cols, n0;
+    const uint8_t *w8;
+    const float *xptr;
+    float *out;
+    size_t ldo;
+    if (!DN) {
+        int row0 = blockIdx.x * QBN, up = row0 >= inner;
+        n0 = row0 - (up ? inner : 0);
+        rows = inner;
+        cols = hidden;
+        w8 = ex < E ? (const uint8_t *)(intptr_t)DP(const int64_t, up ? 9 : 8)[ex]
+                    : DP(const uint8_t, up ? 14 : 13);
+        xptr = DP(const float, 0);
+        out = DP(float, 19) + (size_t)(p0 - w0) * 2 * inner + (up ? inner : 0);
+        ldo = (size_t)2 * inner;
+    } else {
+        n0 = blockIdx.x * QBN;
+        rows = hidden;
+        cols = inner;
+        w8 = ex < E ? (const uint8_t *)(intptr_t)DP(const int64_t, 10)[ex]
+                    : DP(const uint8_t, 15);
+        xptr = DP(const float, 20) + (size_t)(p0 - w0) * inner;
+        if (xh != NULL) {
+            xh += (size_t)(p0 - w0) * inner;
+            if (X2) {
+                xl += (size_t)(p0 - w0) * inner;
+            }
+        }
+        out = DP(float, 21) + (size_t)(p0 - w0) * hidden;
+        ldo = (size_t)hidden;
+    }
+    const size_t rb12 = ((size_t)cols + cols / 2 + cols / 32 + 15) / 16 * 16;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int wm = (warp / 4) * 32, wn_ = (warp % 4) * 32;
+    const int g = lane / 4, c = lane % 4;
+    const int steps = cols / BHK;
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
+        }
+    }
+    auto load = [&](int st, int b) {
+        int k0 = st * BHK;
+        uint8_t *lo = w12s + b * W12_B, *hi = lo + QBN * BF12_LO, *exp_ = hi + QBN * 16;
+        for (int q = threadIdx.x; q < QBN * 4; q += 256) {
+            int nr = q / 4, part = q % 4;
+            const uint8_t *wr = w8 + (size_t)min(n0 + nr, rows - 1) * rb12;
+            if (part < 2) {
+                cp_async16(lo + nr * BF12_LO + 16 * part, wr + k0 + 16 * part);
+            } else if (part == 2) {
+                cp_async16(hi + nr * 16, wr + cols + k0 / 2);
+            } else {
+                cp_async4(exp_ + nr * 4, wr + cols + cols / 2 + (st & ~3));
+            }
+        }
+        if (xh != NULL) {
+            int m = threadIdx.x / 4, kk = (threadIdx.x % 4) * 8;
+            if (m < n) {
+                int src = DN ? m : w.ptok[p0 + m];
+                size_t o = (size_t)src * cols + k0 + kk;
+                cp_async16(&as_[b][m][kk], xh + o);
+                if (X2) {
+                    cp_async16(&al_[b][m][kk], xl + o);
+                }
+            } else {
+                *(uint4 *)&as_[b][m][kk] = make_uint4(0u, 0u, 0u, 0u);
+                if (X2) {
+                    *(uint4 *)&al_[b][m][kk] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            cp_async_commit();
+            return;
+        }
+        cp_async_commit();
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int q = threadIdx.x + 256 * it;
+            int m = q / 8, kk = (q % 8) * 4;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (m < n) {
+                int src = DN ? m : w.ptok[p0 + m];
+                v = *(const float4 *)(xptr + (size_t)src * cols + k0 + kk);
+            }
+            uint16_t h0 = f2bf_rn(v.x), h1 = f2bf_rn(v.y), h2 = f2bf_rn(v.z), h3 = f2bf_rn(v.w);
+            *(uint2 *)&as_[b][m][kk] = make_uint2((uint32_t)h0 | ((uint32_t)h1 << 16),
+                                                  (uint32_t)h2 | ((uint32_t)h3 << 16));
+            if (X2) {
+                uint16_t l0 = f2bf_rn(v.x - __uint_as_float((uint32_t)h0 << 16));
+                uint16_t l1 = f2bf_rn(v.y - __uint_as_float((uint32_t)h1 << 16));
+                uint16_t l2 = f2bf_rn(v.z - __uint_as_float((uint32_t)h2 << 16));
+                uint16_t l3 = f2bf_rn(v.w - __uint_as_float((uint32_t)h3 << 16));
+                *(uint2 *)&al_[b][m][kk] = make_uint2((uint32_t)l0 | ((uint32_t)l1 << 16),
+                                                      (uint32_t)l2 | ((uint32_t)l3 << 16));
+            }
+        }
+    };
+    load(0, 0);
+    for (int st = 0; st < steps; ++st) {
+        int b = st & 1;
+        if (st + 1 < steps) {
+            load(st + 1, b ^ 1);
+            cp_async_wait1();
+        } else {
+            cp_async_wait0();
+        }
+        __syncthreads();
+        uint32_t bf12[2][4][2];
+        {
+            const uint8_t *lo = w12s + b * W12_B, *hi = lo + QBN * BF12_LO, *exp_ = hi + QBN * 16;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int nr = wn_ + j * 8 + g;
+                const uint8_t *lr = lo + nr * BF12_LO + 2 * c, *hr = hi + nr * 16 + 2 * c;
+                uint32_t E2 = (exp_[nr * 4 + (st & 3)] | 256u) * 0x00010001u;
+                uint32_t h0 = *(const uint16_t *)hr, h1 = *(const uint16_t *)(hr + 8);
+                bf12[0][j][0] = bf12_frag(*(const uint16_t *)lr, h0, 0, E2);
+                bf12[0][j][1] = bf12_frag(*(const uint16_t *)(lr + 8), h1, 0, E2);
+                bf12[1][j][0] = bf12_frag(*(const uint16_t *)(lr + 16), h0, 4, E2);
+                bf12[1][j][1] = bf12_frag(*(const uint16_t *)(lr + 24), h1, 4, E2);
+            }
+        }
+        #pragma unroll
+        for (int ks = 0; ks < BHK / 16; ++ks) {
+            int kk = ks * 16;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                int r0 = wm + i * 16;
+                if (r0 >= n) {
+                    continue;
+                }
+                uint32_t a[4];
+                ldsm_x4(a, &as_[b][r0 + (lane & 15)][kk + ((lane >> 4) << 3)]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    mma16816_bf16(acc[i][j], a, bf12[ks][j]);
+                }
+                if (X2) {
+                    ldsm_x4(a, &al_[b][r0 + (lane & 15)][kk + ((lane >> 4) << 3)]);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        mma16816_bf16(acc[i][j], a, bf12[ks][j]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int col = n0 + wn_ + j * 8 + 2 * c;
+            int m = wm + i * 16 + g;
+            if (m < n) {
+                if (col < rows) out[(size_t)m * ldo + col] = acc[i][j][0];
+                if (col + 1 < rows) out[(size_t)m * ldo + col + 1] = acc[i][j][1];
+            }
+            if (m + 8 < n) {
+                if (col < rows) out[(size_t)(m + 8) * ldo + col] = acc[i][j][2];
+                if (col + 1 < rows) out[(size_t)(m + 8) * ldo + col + 1] = acc[i][j][3];
+            }
+        }
+    }
+}
+
+/* Convert the active rows [w0, min(work[1], w0 + wn)) of act2 to bfloat16 plane(s),
+ * skipping empty windows immediately. */
+__global__ void k_qmoe_act_to_bf16(const gp_rec *r, const int64_t *e, int w0, int wn,
+                                   uint16_t *y, uint16_t *ylo)
+{
+    PDL_START();
+    int inner = DI(7);
+    int64_t rows = DP(const int, 18)[1] - (int64_t)w0;
+    if (rows <= 0) {
+        return;
+    }
+    if (wn > 0 && rows > wn) {
+        rows = wn;
+    }
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)rows * inner) {
+        return;
+    }
+    float v = DP(const float, 20)[i];
+    uint16_t h = f2bf_rn(v);
+    y[i] = h;
+    if (ylo != NULL) {
+        ylo[i] = f2bf_rn(v - __uint_as_float((uint32_t)h << 16));
+    }
+}
+
+void qmoe_bf12_tc_launch(int dn, const gp_rec *dr, const int64_t *denv, unsigned nblocks, unsigned tiles,
+                         int w0, int wn, int x1, const uint16_t *xh, const uint16_t *xl, cudaStream_t s)
+{
+    constexpr size_t sm2 = 4u * 64u * (BHK + 8u) * 2u + 2u * 128u * (BF12_LO + 16u + 4u);
+    constexpr size_t sm1 = 2u * 64u * (BHK + 8u) * 2u + 2u * 128u * (BF12_LO + 16u + 4u);
+    static int attr = -1;
+    if (attr != gg_epoch) {
+        cudaFuncSetAttribute(k_qmoe_bf12_tc<0, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_qmoe_bf12_tc<1, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_qmoe_bf12_tc<0, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_qmoe_bf12_tc<1, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        attr = gg_epoch;
+    }
+    dim3 grid(nblocks, tiles);
+    if (x1) {
+        if (dn) {
+            k_qmoe_bf12_tc<1, 0><<<grid, 256, sm1, s>>>(dr, denv, w0, wn, xh, xl);
+        } else {
+            k_qmoe_bf12_tc<0, 0><<<grid, 256, sm1, s>>>(dr, denv, w0, wn, xh, xl);
+        }
+    } else {
+        if (dn) {
+            k_qmoe_bf12_tc<1, 1><<<grid, 256, sm2, s>>>(dr, denv, w0, wn, xh, xl);
+        } else {
+            k_qmoe_bf12_tc<0, 1><<<grid, 256, sm2, s>>>(dr, denv, w0, wn, xh, xl);
+        }
+    }
+}
+
+void qmoe_act_to_bf16_launch(const gp_rec *dr, const int64_t *denv, int w0, int wn,
+                             size_t na, uint16_t *y, uint16_t *ylo, cudaStream_t s)
+{
+    k_qmoe_act_to_bf16<<<(unsigned)cdiv(na, 256), 256, 0, s>>>(dr, denv, w0, wn, y, ylo);
+}
+
 /* The forms of k_kq_tc that only the runtime unit names (its attributes, runtime/launch.cu kt_attr): their
  * code in this unit (build.py: a template kernel's code is in the unit of its definition). */
 template __global__ void k_kq_tc<KT_Q8R>(const gp_rec *, const int64_t *, const int8_t *, const float *,

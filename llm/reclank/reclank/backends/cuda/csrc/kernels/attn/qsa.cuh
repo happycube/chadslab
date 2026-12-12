@@ -101,3 +101,5 @@ int qsa_score_tc_on(void);
 template <int SCORED>
 __global__ void __launch_bounds__(QSA_T) k_qsa_query(const gp_rec *r, const int64_t *e, int j0);
 __global__ void k_kq_multi(const gp_rec *r, const int64_t *e, int skip_bt = 0);
+int kq_multi_f32_on(void);
+void kq_multi_f32_launch(int64_t t, int64_t rows, cudaStream_t s, const gp_rec *dr, const int64_t *denv);

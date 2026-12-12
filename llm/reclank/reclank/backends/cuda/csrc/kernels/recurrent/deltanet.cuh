@@ -183,6 +183,14 @@ template <int KS, bool X2>
 __global__ void __launch_bounds__(32 * KS) k_kqh_nvx_q(const gp_rec *r, const int64_t *e, int dn,
                                                        const int8_t *xq, const int8_t *xl, const float *xs);
 int kqh_nvx_on(void);
+int kqh_q6k_on(void);
+int kqh_q6k_i8_on(void);
+void kqh_q6k_launch(const gp_rec *dr, const int64_t *denv, unsigned t, unsigned tk,
+                    int64_t inner, int64_t hidden, int has_sh, int rot, cudaStream_t s);
+void kqh_q6k_i8_gu_launch(const gp_rec *dr, const int64_t *denv, const int8_t *xq, const float *xs,
+                          unsigned t, unsigned tk, int64_t inner, int has_sh, int rot, cudaStream_t s);
+void kqh_q6k_i8_dn_launch(const gp_rec *dr, const int64_t *denv, const int8_t *axq, const float *axs,
+                          unsigned t, unsigned tk, int64_t hidden, int has_sh, cudaStream_t s);
 __global__ void k_kqh_sum(const gp_rec *r, const int64_t *e, int ct = 0);
 
 #define KQH_TOPK_MAX 16      /* the most experts of a token (k_moe_combine) */

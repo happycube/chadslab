@@ -141,7 +141,9 @@ extern "C" int rc_gpu_host_unregister(void *p)
 extern "C" int rc_gpu_cache_copy_q4s(const int64_t *ranges, int count, const int64_t *packs, int npacks)
 {
     if (gg_cache_ep != gg_epoch) {
-        CK(cudaStreamCreateWithFlags(&gg_cstream, cudaStreamNonBlocking));
+        int lo = 0, hi_ = 0;
+        CK(cudaDeviceGetStreamPriorityRange(&lo, &hi_));
+        CK(cudaStreamCreateWithPriority(&gg_cstream, cudaStreamNonBlocking, lo));
         for (int k = 0; k < GG_CACHE_JOBS; ++k) {
             CK(cudaEventCreateWithFlags(&gg_cev[k], cudaEventDisableTiming));
         }

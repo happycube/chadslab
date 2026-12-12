@@ -270,8 +270,8 @@ static inline float kq_part_act(float g, float u, int dsv, int clamp, int gelu, 
  * out): a prefetch of all of them took 477 us, the wait for the signal 309, and held the task back (a
  * step 34.1 -> 39.1 ms). The likeliest experts first, the gate and up rows of all, then the down rows.
  * The task after compares its experts with the guess (rc_ds_spec_stats). */
-static float kq_spec_sel[1024];
-static int32_t kq_spec_list[16], kq_spec_rank[16];
+static float kq_spec_sel[4 * 1024];
+static int32_t kq_spec_list[32], kq_spec_rank[32];
 static int kq_spec_n = -1;
 static int64_t kq_spec_st[4];              /* the guessed experts, the task's, the hits, the tasks */
 static volatile uint64_t kq_spec_sink;
@@ -286,66 +286,174 @@ void rc_ds_spec_stats(int64_t *out, int reset)
     }
 }
 
-static inline uint64_t kq_spec_touch(const uint8_t *p, size_t n)
+static inline uint64_t kq_spec_touch_stop(const uint8_t *p, size_t n, int pref,
+                                          const int64_t *next, int64_t want, int *stopped)
 {
     uint64_t s = 0;
-    for (size_t o = 0; o < n; o += 64) {
-        s += *(const volatile uint64_t *)(p + o);
+    for (size_t o = 0; o < n; o += 1024) {
+        if (next != NULL && __atomic_load_n(next, __ATOMIC_ACQUIRE) >= want) {
+            *stopped = 1;
+            return s;
+        }
+        size_t end = o + 1024 < n ? o + 1024 : n;
+        if (pref == 1) {
+            for (size_t x = o; x < end; x += 64) {
+                __builtin_prefetch(p + x, 0, 2);
+            }
+        } else if (pref == 2) {
+            for (size_t x = o; x < end; x += 64) {
+                __builtin_prefetch(p + x, 0, 3);
+            }
+        } else {
+            for (size_t x = o; x < end; x += 64) {
+                s += *(const volatile uint64_t *)(p + x);
+            }
+        }
     }
     return s;
 }
 
-static void kq_moe_spec_body(const float *hf, int k, int experts, const int64_t *pm_all, int hidden, int inner,
+static int kq_bf12_part_cfg(int *ngu_out, int *ndn_out);
+
+static int kq_spec_assign_mode(void)
+{
+    static int init = 0, mode = -1;
+    if (!__atomic_load_n(&init, __ATOMIC_ACQUIRE)) {
+        const char *qa = getenv("RECLANK_QWEN_SPEC_ASSIGN");
+        mode = qa ? atoi(qa) : -1;
+        __atomic_store_n(&init, 1, __ATOMIC_RELEASE);
+    }
+    return mode;
+}
+
+static void kq_moe_spec_body(const float *hf, int t, int k, int experts, const int64_t *pm_all, int hidden, int inner,
                              const int32_t *gu, const int32_t *dn, int nparts, int team, const uint16_t *gate,
                              const float *bias, const int32_t *map, const int64_t *cur, const int64_t *next)
 {
-    static int maxn = -1, dn_on = 1;
-    if (maxn < 0) {
+    static int ds_init = 0, ds_maxn = 6, ds_dn = 1;
+    static int qw_maxn = 0, qw_topk = 0, qw_min = -1, qw_dn = 1, qw_pref = 0;
+    if (!__atomic_load_n(&ds_init, __ATOMIC_ACQUIRE)) {
         const char *v = getenv("RECLANK_DS_SPEC_N"), *d = getenv("RECLANK_DS_SPEC_DN");
-        maxn = v && atoi(v) >= 0 ? atoi(v) : 6;
-        maxn = maxn < 16 ? maxn : 16;
-        dn_on = d ? atoi(d) != 0 : 1;
+        int m = v && atoi(v) >= 0 ? atoi(v) : 6;
+        ds_maxn = m < 16 ? m : 16;
+        ds_dn = d ? atoi(d) != 0 : 1;
+        const char *qn = getenv("RECLANK_QWEN_SPEC_N"), *qk = getenv("RECLANK_QWEN_SPEC_TOPK");
+        const char *qm = getenv("RECLANK_QWEN_SPEC_MIN");
+        const char *qd = getenv("RECLANK_QWEN_SPEC_DN"), *qp = getenv("RECLANK_QWEN_SPEC_PREF");
+        qw_maxn = qn && atoi(qn) > 0 ? atoi(qn) : 0;
+        if (qw_maxn > 32) {
+            qw_maxn = 32;
+        }
+        qw_topk = qk && atoi(qk) > 0 ? atoi(qk) : 0;
+        qw_min = qm ? atoi(qm) : -1;
+        qw_dn = qd ? atoi(qd) != 0 : 1;
+        qw_pref = qp ? atoi(qp) : 0;
+        __atomic_store_n(&ds_init, 1, __ATOMIC_RELEASE);
+    }
+    int qw_assign = kq_spec_assign_mode();
+    if (qw_assign < 0) {
+        qw_assign = 2;
     }
     const int tid = omp_get_thread_num(), nth = nparts * team;
-    if (experts > 1024 || k > 16 || omp_get_num_threads() != nth) {
+    const int f32_router = bias == NULL;
+    if (experts > 1024 || k > 16 || t < 1 || t > 4 || omp_get_num_threads() != nth) {
         return;
     }
     int lo, hi;
     kq_part_share(experts, tid, nth, &lo, &hi);
-    for (int e = lo; e < hi; ++e) {
-        const uint16_t *w = gate + (size_t)e * hidden;
-        float a = 0.f;
-        #pragma omp simd reduction(+ : a)
-        for (int c = 0; c < hidden; ++c) {
-            uint32_t u = (uint32_t)w[c] << 16;
-            float f;
-            memcpy(&f, &u, 4);
-            a += f * hf[c];
+    if (f32_router) {
+        const float *fg = (const float *)gate;
+        for (int e = lo; e < hi; ++e) {
+            const float *w = fg + (size_t)e * hidden;
+            for (int j = 0; j < t; ++j) {
+                const float *x = hf + (size_t)j * hidden;
+                float a = 0.f;
+                #pragma omp simd reduction(+ : a)
+                for (int c = 0; c < hidden; ++c) {
+                    a += w[c] * x[c];
+                }
+                kq_spec_sel[(size_t)j * experts + e] = a;
+            }
         }
-        float sp = a > 20.f ? a : log1pf(expf(a));
-        kq_spec_sel[e] = sqrtf(sp) + bias[e];
+    } else {
+        for (int e = lo; e < hi; ++e) {
+            const uint16_t *w = gate + (size_t)e * hidden;
+            float a = 0.f;
+            #pragma omp simd reduction(+ : a)
+            for (int c = 0; c < hidden; ++c) {
+                uint32_t u = (uint32_t)w[c] << 16;
+                float f;
+                memcpy(&f, &u, 4);
+                a += f * hf[c];
+            }
+            float sp = a > 20.f ? a : log1pf(expf(a));
+            kq_spec_sel[e] = sqrtf(sp) + bias[e];
+        }
     }
     #pragma omp barrier
     if (tid == 0) {
-        /* the top k (ties: the lower id), the cold ones in id order (the order of the task's used) */
-        int top[16], n = 0;
-        for (int j = 0; j < k; ++j) {
-            int b = -1;
-            for (int e = 0; e < experts; ++e) {
-                int taken = 0;
-                for (int q = 0; q < j; ++q) {
-                    taken |= top[q] == e;
-                }
-                if (!taken && (b < 0 || kq_spec_sel[e] > kq_spec_sel[b])) {
-                    b = e;
+        int n = 0;
+        if (f32_router) {
+            /* Select top-topk OVERALL per token (interleaved across tokens), keeping only those
+             * that are cold (map[e] < 0), up to want_n. Skip prefetching altogether when fewer
+             * than min_cold cold experts are predicted (on warm layers CPU cold MoE is already
+             * hidden behind GPU KQ_HOT_MOE, so prefetching wastes DRAM bandwidth). */
+            uint8_t seen_tok[4][1024], picked[1024];
+            memset(seen_tok, 0, (size_t)t * 1024);
+            memset(picked, 0, (size_t)experts);
+            const int topk = qw_topk > 0 ? qw_topk : k;
+            const int want_n = qw_maxn > 0 ? qw_maxn : 3;
+            const int min_cold = qw_min >= 0 ? qw_min : (t == 1 ? 2 : 3);
+            const int cap = want_n < 32 ? want_n : 32;
+            int total_cold = 0;
+            for (int round = 0; round < topk; ++round) {
+                for (int j = 0; j < t; ++j) {
+                    const float *sc = kq_spec_sel + (size_t)j * experts;
+                    int best = -1;
+                    float bv = -1e30f;
+                    for (int e = 0; e < experts; ++e) {
+                        if (!seen_tok[j][e] && sc[e] > bv) {
+                            bv = sc[e];
+                            best = e;
+                        }
+                    }
+                    if (best >= 0) {
+                        seen_tok[j][best] = 1;
+                        if (map[best] < 0 && !picked[best]) {
+                            picked[best] = 1;
+                            ++total_cold;
+                            if (n < cap) {
+                                kq_spec_rank[n] = best;
+                                kq_spec_list[n++] = best;
+                            }
+                        }
+                    }
                 }
             }
-            top[j] = b;
-        }
-        for (int j = 0; j < k; ++j) {
-            if (top[j] >= 0 && map[top[j]] < 0 && n < maxn) {
-                kq_spec_rank[n] = top[j];
-                kq_spec_list[n++] = top[j];
+            if (total_cold < min_cold) {
+                n = 0;
+            }
+        } else {
+            /* the top k (ties: the lower id), the cold ones in id order (the order of the task's used) */
+            int top[16];
+            for (int j = 0; j < k; ++j) {
+                int b = -1;
+                for (int e = 0; e < experts; ++e) {
+                    int taken = 0;
+                    for (int q = 0; q < j; ++q) {
+                        taken |= top[q] == e;
+                    }
+                    if (!taken && (b < 0 || kq_spec_sel[e] > kq_spec_sel[b])) {
+                        b = e;
+                    }
+                }
+                top[j] = b;
+            }
+            for (int j = 0; j < k; ++j) {
+                if (top[j] >= 0 && map[top[j]] < 0 && n < ds_maxn) {
+                    kq_spec_rank[n] = top[j];
+                    kq_spec_list[n++] = top[j];
+                }
             }
         }
         for (int a = 1; a < n; ++a) {
@@ -360,6 +468,9 @@ static void kq_moe_spec_body(const float *hf, int k, int experts, const int64_t 
     }
     #pragma omp barrier
     const int n = kq_spec_n, part = tid / team, lt = tid % team;
+    if (n <= 0) {
+        return;
+    }
     const int ni = gu[2 * part + 1], nd = dn[2 * part + 1];
     const int64_t *pm = pm_all + 12 * part;
     const uint8_t *Gw = (const uint8_t *)(intptr_t)pm[0], *Uw = (const uint8_t *)(intptr_t)pm[4];
@@ -368,36 +479,86 @@ static void kq_moe_spec_body(const float *hf, int k, int experts, const int64_t 
     const int Gr = (int)pm[3], Ur = (int)pm[7], Dr = (int)pm[11];
     const size_t rbg = kq_row_bytes((int)pm[1], hidden), rbu = kq_row_bytes((int)pm[5], hidden);
     const size_t rbd = kq_row_bytes((int)pm[9], inner);
-    /* the signal of the next task: then the reads stop (checked each unit of 16 rows) */
+    int bf_ngu = 8, bf_ndn = 8;
+    kq_bf12_part_cfg(&bf_ngu, &bf_ndn);
+    const int ngu = (f32_router && pm[1] == KQ_BF12 && pm[5] == KQ_BF12) ? bf_ngu : 16;
+    const int ndn = (f32_router && pm[9] == KQ_BF12) ? bf_ndn : 16;
+    const int dn_on = f32_router ? qw_dn : ds_dn;
+    const int assign = f32_router ? qw_assign : 1;
+    const int pref = f32_router ? qw_pref : 0;
+    /* the signal of the next task: then the reads stop (checked every 1 KB inside touch) */
     const int64_t want = cur != NULL ? __atomic_load_n(cur, __ATOMIC_ACQUIRE) : 0;
-#define KQ_SPEC_STOP() (next != NULL && __atomic_load_n(next, __ATOMIC_ACQUIRE) >= want)
     uint64_t sink = 0;
-    for (int m = 0; m < 2 && (m == 0 || dn_on); ++m) {
-        for (int r = 0; r < n; ++r) {
-            /* (the rank's expert; the split of the task: its place in id order) */
+    int stopped = 0;
+    for (int m = 0; m < 2 && (m == 0 || dn_on) && !stopped; ++m) {
+        const int step = m == 0 ? ngu : ndn;
+        const int per = (m == 0 ? ni : nd) / step;
+        for (int r = 0; r < n && !stopped; ++r) {
             const int e = kq_spec_rank[r];
-            int s0 = 0;
-            while (kq_spec_list[s0] != e) {
-                ++s0;
-            }
             int64_t qa, qb;
-            kq_part_units(m == 0 ? ni / 16 : nd / 16, n, lt, team, s0, 1, &qa, &qb);
-            for (int64_t q = qa; q < qb; ++q) {
-                if (KQ_SPEC_STOP()) {
-                    goto done;
+            if (assign == 2) {
+                int lo_u, hi_u;
+                kq_part_share(per, (lt + e * 7) % team, team, &lo_u, &hi_u);
+                qa = lo_u;
+                qb = hi_u;
+            } else if (assign == 0) {
+                int lo_u, hi_u;
+                kq_part_share(per, lt, team, &lo_u, &hi_u);
+                qa = lo_u;
+                qb = hi_u;
+            } else {
+                int s0 = 0;
+                while (kq_spec_list[s0] != e) {
+                    ++s0;
                 }
+                kq_part_units(per, n, lt, team, s0, 1, &qa, &qb);
+            }
+            for (int64_t q = qa; q < qb && !stopped; ++q) {
                 if (m == 0) {
-                    sink += kq_spec_touch(Gw + (size_t)e * Gs + (size_t)(Gr + 16 * q) * rbg, 16 * rbg);
-                    sink += kq_spec_touch(Uw + (size_t)e * Us + (size_t)(Ur + 16 * q) * rbu, 16 * rbu);
+                    sink += kq_spec_touch_stop(Gw + (size_t)e * Gs + (size_t)(Gr + step * q) * rbg,
+                                               (size_t)step * rbg, pref, next, want, &stopped);
+                    if (!stopped) {
+                        sink += kq_spec_touch_stop(Uw + (size_t)e * Us + (size_t)(Ur + step * q) * rbu,
+                                                   (size_t)step * rbu, pref, next, want, &stopped);
+                    }
                 } else {
-                    sink += kq_spec_touch(Dw + (size_t)e * Ds + (size_t)(Dr + 16 * q) * rbd, 16 * rbd);
+                    sink += kq_spec_touch_stop(Dw + (size_t)e * Ds + (size_t)(Dr + step * q) * rbd,
+                                               (size_t)step * rbd, pref, next, want, &stopped);
                 }
             }
         }
     }
-done:
-#undef KQ_SPEC_STOP
     kq_spec_sink += sink;
+}
+
+/* Thread-safe once-init settings for BF12 part fast path:
+ * RECLANK_BF12_PART_FAST (default 1): bit 0 = skip dead int8/int16 quant in A/copy/D + fuse GU+act in B;
+ *   bit 1 = skip D (read act2 directly); bit 2 = write out directly in E; bit 3 = direct_x in A.
+ * RECLANK_BF12_PART_NGU (default 8), RECLANK_BF12_PART_NDN (default 8). */
+static int kq_bf12_part_cfg(int *ngu_out, int *ndn_out)
+{
+    static int init = 0, fast = 1, ngu = 8, ndn = 8;
+    if (!__atomic_load_n(&init, __ATOMIC_ACQUIRE)) {
+        const char *v = getenv("RECLANK_BF12_PART_FAST");
+        int f = v ? atoi(v) : 1;
+        const char *vg = getenv("RECLANK_BF12_PART_NGU");
+        int g = vg ? atoi(vg) : 8;
+        if (g != 4 && g != 8 && g != 16) {
+            g = 8;
+        }
+        const char *vd = getenv("RECLANK_BF12_PART_NDN");
+        int d = vd ? atoi(vd) : 8;
+        if (d != 4 && d != 8 && d != 16) {
+            d = 8;
+        }
+        fast = f;
+        ngu = g;
+        ndn = d;
+        __atomic_store_n(&init, 1, __ATOMIC_RELEASE);
+    }
+    *ngu_out = ngu;
+    *ndn_out = ndn;
+    return fast;
 }
 
 static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *val, int t, int k0,
@@ -408,7 +569,7 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
                              const int64_t *spec_next)
 {
     if (flags & 4096) {
-        kq_moe_spec_body(hf, k0, experts, pm_all, hidden, inner, gu, dn, nparts, team, spec_gate, spec_bias,
+        kq_moe_spec_body(hf, t, k0, experts, pm_all, hidden, inner, gu, dn, nparts, team, spec_gate, spec_bias,
                          spec_map, spec_cur, spec_next);
         return;
     }
@@ -541,11 +702,18 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
         xf = (float *)ma_take(&p, (size_t)P * hidden * 4);
     }
     const int gbf = Gt == KQ_BF12, ubf = Ut == KQ_BF12, dbf = Dt == KQ_BF12;
+    int bf_ngu = 8, bf_ndn = 8;
+    const int bf_fast = kq_bf12_part_cfg(&bf_ngu, &bf_ndn);
+    const int bf_gu = (bf_fast & 1) && gbf && ubf && !e3;
+    const int bf_dn = (bf_fast & 1) && dbf && !e3 && !kq_moe_rot;
+    const int bf_skip_d = (bf_fast & 2) && bf_dn;
     /* (units of 32 rows for KQ_MXX, kq_mxx_rows32 feeding two groups from each
      * broadcast of x, were slower on a prompt: 16 here) */
     /* (KQ_E3: a unit is a tile column, 16 outputs) */
-    const int ngu = e3 || Gt == KQ_NVX || Gt == KQ_Q4X || Gt == KQ_MXX ? 16 : 4;
-    const int ndn = e3 || Dt == KQ_NVX || Dt == KQ_Q4X || Dt == KQ_MXX ? 16 : kq_ndn_rows();
+    const int ngu = e3 || Gt == KQ_NVX || Gt == KQ_Q4X || Gt == KQ_MXX ? 16
+                    : (bf_gu && ni % bf_ngu == 0 ? bf_ngu : 4);
+    const int ndn = e3 || Dt == KQ_NVX || Dt == KQ_Q4X || Dt == KQ_MXX ? 16
+                    : (bf_dn && nd % bf_ndn == 0 ? bf_ndn : kq_ndn_rows());
     /* flag 128 (DeepSeek V4.1): the act is silu(min(g, 10)) clamp(u, -10, 10)
      * times the weight of the pair (the reference's Expert), and the down rows
      * are summed as they are */
@@ -570,7 +738,9 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
      * for the groups of the dynamic split (a prompt: 3% slower) */
     int ch, tmin;
     const int dyn = kq_part_dyn(&ch, &tmin) && t >= tmin;
-    const int fuse = !e3 && !b12x && !gbf && !ubf && ngu == 16 && ni % 16 == 0 && !dyn && kq_part_fuse_on();
+    const int fuse = !e3 && !b12x && !dyn && kq_part_fuse_on() &&
+                     ((!gbf && !ubf && ngu == 16 && ni % 16 == 0) || (bf_gu && ni % ngu == 0));
+    const int direct_out = (bf_fast & 4) && bf_dn && !b12x && (flags & 64) != 0 && ndn <= 16;
     int64_t *cnt_b = &kq_pdyn[part][0], *cnt_e = &kq_pdyn[part][8];
     int lo, hi;
     /* A: the int8 rows of the tokens (their groups of 32 shared by the threads
@@ -618,7 +788,18 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             pair_q[pos] = q;
         }
         *nused_p = nu;
-        if (part == 0 && kcount != NULL && kq_spec_n >= 0) {
+        int dx = (bf_fast & 8) && bf_gu && t <= 4;
+        for (int ui = 0; ui < nu && dx; ++ui) {
+            int e = used[ui], s0 = start[e], n = start[e + 1] - s0;
+            for (int j = 1; j < n; ++j) {
+                if (pair_tok[s0 + j] != pair_tok[s0] + j) {
+                    dx = 0;
+                    break;
+                }
+            }
+        }
+        nused_p[2] = dx;
+        if (part == 0 && kq_spec_n >= 0) {
             /* (the guess of the prefetch before: flag 4096) */
             int h = 0;
             for (int a = 0; a < nu; ++a) {
@@ -634,7 +815,16 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
         __atomic_store_n(cnt_b, 0, __ATOMIC_RELAXED);
         __atomic_store_n(cnt_e, 0, __ATOMIC_RELAXED);
     }
-    if ((lt > 0 || team == 1) && !e3 && !b12x) {
+    if ((lt > 0 || team == 1) && (bf_fast & 8) && bf_gu && t <= 4) {
+        /* Copy the t float32 input rows into NUMA-local xf in parallel with lt==0's sort. */
+        int qt = team > 1 ? team - 1 : 1, ql = team > 1 ? lt - 1 : 0;
+        int nchunks = t * (hidden / 64);
+        kq_part_share(nchunks, ql, qt, &lo, &hi);
+        for (int c = lo; c < hi; ++c) {
+            memcpy(xf + (size_t)c * 64, hf + (size_t)c * 64, 64 * 4);
+        }
+    }
+    if ((lt > 0 || team == 1) && !e3 && !b12x && !bf_gu) {
         int qt = team > 1 ? team - 1 : 1, ql = team > 1 ? lt - 1 : 0;
         kq_part_share(t * nph, ql, qt, &lo, &hi);
         for (int x = lo; x < hi; ++x) {
@@ -654,6 +844,7 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
     KQ_PP(0);
     kq_part_barrier(part, team);
     k = nused_p[1];         /* (the first thread's count: see k above) */
+    const int direct_x = nused_p[2];
     KQ_PP(1);
     /* the block of expert e of matrix m (0 gate, 1 up, 2 down; KQ_E3) */
 #define KQ_E3_BLK(m, e) ((m) == 0 ? Gw + (size_t)(e) * Gs : (m) == 1 ? Uw + (size_t)(e) * Us : Dw + (size_t)(e) * Ds)
@@ -677,8 +868,10 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             }
         }
         hi = lo;        /* (no rows of the other types) */
-    } else {
+    } else if (!direct_x) {
         kq_part_share(start[ne], lt, team, &lo, &hi);
+    } else {
+        lo = hi = 0;
     }
     for (int q = lo; q < hi && b12x; ++q) {
         const float *hr = hf + (size_t)pair_tok[q] * hidden;
@@ -687,7 +880,11 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             xr[i] = kq_bf16r(hr[i]);
         }
     }
-    for (int q = lo; q < hi && !b12x; ++q) {
+    for (int q = lo; q < hi && !b12x && bf_gu; ++q) {
+        int j = pair_tok[q];
+        memcpy(xf + (size_t)q * hidden, hf + (size_t)j * hidden, (size_t)hidden * 4);
+    }
+    for (int q = lo; q < hi && !b12x && !bf_gu; ++q) {
         int j = pair_tok[q];
         memcpy(xq + (size_t)q * hidden, tq + (size_t)j * hidden, (size_t)hidden);
         memcpy(xs + (size_t)q * nph, ts + (size_t)j * nph, (size_t)nph * 4);
@@ -706,7 +903,9 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
         }
     }
     KQ_PP(2);
-    kq_part_barrier(part, team);
+    if (!direct_x) {
+        kq_part_barrier(part, team);
+    }
     KQ_PP(3);
     const int nu = *nused_p;
     P = start[ne];
@@ -729,10 +928,44 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             }                                                                                      \
             break;                                                                                 \
         }                                                                                          \
+        if (fuse && bf_gu) {                                                                       \
+            const int r16 = (int)(qq) * ngu;                                                       \
+            const float *xr = direct_x ? xf + (size_t)pair_tok[s0] * hidden : xf + (size_t)s0 * hidden; \
+            const uint8_t *wg = Gw + (size_t)e * Gs + (size_t)(Gr + r16) * rbg;                    \
+            const uint8_t *wu = Uw + (size_t)e * Us + (size_t)(Ur + r16) * rbu;                    \
+            if (n <= 4 && ngu <= 16) {                                                             \
+                float gbuf[4 * 16], ubuf[4 * 16];                                                  \
+                kq_rows_bf12_f(wg, rbg, ngu, hidden, xr, (size_t)hidden, n, gbuf, (size_t)ngu);    \
+                kq_rows_bf12_f(wu, rbu, ngu, hidden, xr, (size_t)hidden, n, ubuf, (size_t)ngu);    \
+                for (int jj = 0; jj < n; ++jj) {                                                   \
+                    int q_ = s0 + jj;                                                              \
+                    float wq_ = dsv ? val[pair_q[q_]] : 0.f;                                       \
+                    float *o_ = act2 + (size_t)q_ * inner + a0 + r16;                              \
+                    const float *gp_ = gbuf + (size_t)jj * ngu, *up_ = ubuf + (size_t)jj * ngu;    \
+                    for (int i_ = 0; i_ < ngu; ++i_) {                                             \
+                        o_[i_] = kq_part_act(gp_[i_], up_[i_], dsv, clamp, gelu, wq_);             \
+                    }                                                                              \
+                }                                                                                  \
+            } else {                                                                               \
+                kq_rows_bf12_f(wg, rbg, ngu, hidden, xr, (size_t)hidden, n,                        \
+                               act + (size_t)s0 * 2 * ni + r16, (size_t)2 * ni);                   \
+                kq_rows_bf12_f(wu, rbu, ngu, hidden, xr, (size_t)hidden, n,                        \
+                               act + (size_t)s0 * 2 * ni + ni + r16, (size_t)2 * ni);              \
+                for (int q_ = s0; q_ < s0 + n; ++q_) {                                             \
+                    const float *a_ = act + (size_t)q_ * 2 * ni, wq_ = dsv ? val[pair_q[q_]] : 0.f;\
+                    float *o_ = act2 + (size_t)q_ * inner + a0;                                    \
+                    for (int i_ = r16; i_ < r16 + ngu; ++i_) {                                     \
+                        o_[i_] = kq_part_act(a_[i_], a_[ni + i_], dsv, clamp, gelu, wq_);          \
+                    }                                                                              \
+                }                                                                                  \
+            }                                                                                      \
+            break;                                                                                 \
+        }                                                                                          \
         const uint8_t *w = isup ? Uw + (size_t)e * Us + (size_t)(Ur + r) * rbu                     \
                                 : Gw + (size_t)e * Gs + (size_t)(Gr + r) * rbg;                    \
         if (isup ? ubf : gbf) {                                                                    \
-            kq_rows_bf12_f(w, isup ? rbu : rbg, ngu, hidden, xf + (size_t)s0 * hidden, (size_t)hidden, \
+            const float *xr = direct_x ? xf + (size_t)pair_tok[s0] * hidden : xf + (size_t)s0 * hidden; \
+            kq_rows_bf12_f(w, isup ? rbu : rbg, ngu, hidden, xr, (size_t)hidden,                   \
                            n, act + (size_t)s0 * 2 * ni + rr, (size_t)2 * ni);                     \
             break;                                                                                 \
         }                                                                                          \
@@ -774,10 +1007,21 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             }
         }
     } else {
+        const int am = kq_spec_assign_mode();
+        const int inv_assign = bf_gu && t <= 4 && (am == 2 || (am < 0 && (flags & 16384)));
         for (int ui = 0; ui < nu; ++ui) {
             int e = used[ui], s0 = start[e], n = start[e + 1] - s0;
             int64_t qa, qb;
-            kq_part_units(per_gu, P, lt, team, s0, n, &qa, &qb);
+            if (inv_assign) {
+                int lo_u, hi_u;
+                kq_part_share(per_gu, (lt + e * 7) % team, team, &lo_u, &hi_u);
+                qa = lo_u;
+                qb = hi_u;
+            } else if (bf_gu && t <= 4) {
+                kq_part_units(per_gu, nu, lt, team, ui, 1, &qa, &qb);
+            } else {
+                kq_part_units(per_gu, P, lt, team, s0, n, &qa, &qb);
+            }
             for (int64_t qq = qa; qq < qb; ++qq) {
                 KQ_GU_UNIT(ui, qq);
             }
@@ -881,10 +1125,10 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             }
         }
     }
-    for (int q = lo; q < hi && !e3; ++q) {
+    for (int q = lo; q < hi && !e3 && !bf_skip_d; ++q) {
         float *a = arow + (size_t)q * inner;
         memcpy(a, act2 + (size_t)q * inner, (size_t)inner * 4);
-        if (b12x) {
+        if (b12x || bf_dn) {
             continue;           /* (the float rows of the act, as they are) */
         }
         if (kq_moe_rot) {
@@ -911,7 +1155,9 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
         }
     }
     KQ_PP(8);
-    kq_part_barrier(part, team);
+    if (!bf_skip_d) {
+        kq_part_barrier(part, team);
+    }
     KQ_PP(9);
     /* E: the down rows of the part */
     const int per_dn = nd / ndn;
@@ -929,8 +1175,27 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
         }                                                                                          \
         const uint8_t *w = Dw + (size_t)e * Ds + (size_t)(Dr + r) * rbd;                           \
         if (dbf) {                                                                                 \
-            kq_rows_bf12_f(w, rbd, ndn, inner, arow + (size_t)s0 * inner, (size_t)inner, n,        \
-                           de + (size_t)s0 * nd + r, (size_t)nd);                                  \
+            const float *ar = bf_skip_d ? act2 + (size_t)s0 * inner : arow + (size_t)s0 * inner;   \
+            if (direct_out) {                                                                      \
+                if (n == 1) {                                                                      \
+                    kq_rows_bf12_f(w, rbd, ndn, inner, ar, (size_t)inner, 1,                       \
+                                   out + (size_t)pair_q[s0] * hidden + c0 + r, (size_t)ndn);       \
+                } else {                                                                           \
+                    float dbuf[4 * 16];                                                            \
+                    for (int j0 = 0; j0 < n; j0 += 4) {                                            \
+                        int m_ = n - j0 < 4 ? n - j0 : 4;                                          \
+                        kq_rows_bf12_f(w, rbd, ndn, inner, ar + (size_t)j0 * inner, (size_t)inner, \
+                                       m_, dbuf, (size_t)ndn);                                     \
+                        for (int jj = 0; jj < m_; ++jj) {                                          \
+                            memcpy(out + (size_t)pair_q[s0 + j0 + jj] * hidden + c0 + r,           \
+                                   dbuf + (size_t)jj * ndn, (size_t)ndn * 4);                      \
+                        }                                                                          \
+                    }                                                                              \
+                }                                                                                  \
+            } else {                                                                               \
+                kq_rows_bf12_f(w, rbd, ndn, inner, ar, (size_t)inner, n,                           \
+                               de + (size_t)s0 * nd + r, (size_t)nd);                              \
+            }                                                                                      \
             break;                                                                                 \
         }                                                                                          \
         if (b12x) {                                                                                \
@@ -950,10 +1215,21 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             }
         }
     } else {
+        const int am = kq_spec_assign_mode();
+        const int inv_assign = bf_dn && t <= 4 && (am == 2 || (am < 0 && (flags & 16384)));
         for (int ui = 0; ui < nu; ++ui) {
             int e = used[ui], s0 = start[e], n = start[e + 1] - s0;
             int64_t qa, qb;
-            kq_part_units(per_dn, P, lt, team, s0, n, &qa, &qb);
+            if (inv_assign) {
+                int lo_u, hi_u;
+                kq_part_share(per_dn, (lt + e * 7) % team, team, &lo_u, &hi_u);
+                qa = lo_u;
+                qb = hi_u;
+            } else if (bf_dn && t <= 4) {
+                kq_part_units(per_dn, nu, lt, team, ui, 1, &qa, &qb);
+            } else {
+                kq_part_units(per_dn, P, lt, team, s0, n, &qa, &qb);
+            }
             for (int64_t qq = qa; qq < qb; ++qq) {
                 KQ_DN_UNIT(ui, qq);
             }
@@ -961,6 +1237,11 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
     }
 #undef KQ_DN_UNIT
     KQ_PP(10);
+    if (direct_out) {
+        KQ_PP(11);
+        KQ_PP(12);
+        goto finish;
+    }
     kq_part_barrier(part, team);
     KQ_PP(11);
     if (e3) {
@@ -1009,7 +1290,7 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             }
         }
         KQ_PP(12);
-        return;
+        goto finish;
     }
     if (flags & 2048) {
         /* flag 2048 (DeepSeek V4.1, GP_DS_HC_STEP): out is float64 [t, hidden], each token's sum of its
@@ -1029,7 +1310,7 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             od[(size_t)j * hidden + c0 + c] = o;
         }
         KQ_PP(12);
-        return;
+        goto finish;
     }
     kq_part_share(t * nd, lt, team, &lo, &hi);
     for (int x = lo; x < hi; ++x) {
@@ -1049,6 +1330,19 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
         out[(size_t)j * hidden + c0 + c] = o;
     }
     KQ_PP(12);
+finish:
+    if ((flags & 8192) && spec_gate != NULL && spec_bias != NULL && spec_map != NULL) {
+        /* Fused inline speculative prefetch: release GPU's GP_AWAIT flag immediately while staying
+         * inside the same OpenMP parallel region (zero second GP_RUN_PARTS fork/join!). */
+        #pragma omp barrier
+        if (tid == 0 && spec_cur != NULL) {
+            int64_t seq = __atomic_load_n(&spec_cur[0], __ATOMIC_ACQUIRE);
+            __atomic_store_n((int64_t *)&spec_cur[1], seq, __ATOMIC_RELEASE);
+        }
+        kq_moe_spec_body(hf, t, k0, experts, (const int64_t *)spec_bias, hidden, inner, gu, dn,
+                         nparts, team, spec_gate, NULL, spec_map,
+                         spec_cur != NULL ? &spec_cur[0] : NULL, spec_next);
+    }
     /* (the end of the region of GP_RUN_PARTS is the last barrier) */
     (void)exp_of;
 }

@@ -76,6 +76,10 @@ HOT_SWAP = float(os.environ.get("RECLANK_GPU_HOT_SWAP", "0") or 0)
 # dense attention of the layer is most of it), and the verify groups after
 # 16K 35.5 -> 37.2 ms (the memory of the second mixed program, from the pool?).
 MTP_MIX = int(os.environ.get("RECLANK_GPU_MTP_MIX", "0"))
+# RECLANK_QWEN_SPEC (0: off; 1: CPU-only router_{i+1}(mixed_i); 2: GPU-hidden hc_ffn_{i+1}(H_i)
+# between KQ_HOT_MOE and GP_AWAIT, then CPU router_{i+1} + L2/L3 cache preload of predicted cold
+# experts while the GPU runs layer i+1's attention/DeltaNet).
+QWEN_SPEC = int(os.environ.get("RECLANK_QWEN_SPEC", "0") or 0)
 
 
 class _Emit4:
@@ -138,7 +142,53 @@ class _Emit4:
         if self.t > 1 and not swapped:
             sel = self.dev.sel_of(self.t)
             prog.emit(P.COPY, idx, sel[i], idx.nbytes)
-        self.dev._moe_split(prog, i, xb["src"], idx, val, slog, out, cold=self.colds.pop(i, None))
+        spec_mode = 0 if getattr(self.dev, "_no_spec", False) else QWEN_SPEC
+        spec = None
+        side = None
+        if (spec_mode > 0 and self.t <= 4 and self.dev.parts is not None
+                and i in self.dev.parts.pm and i in self.dev.stores):
+            if i + 1 < self.dev.L and i + 1 in self.dev.parts.pm and i + 1 in self.dev.stores:
+                gw = self.dev.spec_router(i + 1)
+                if spec_mode == 3:
+                    spec = (gw, None, None, True)
+                elif spec_mode == 2:
+                    cfg = self.m.cfg
+                    hc, hid, lr = cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank
+                    HD = hc * hid
+                    t = self.t
+                    hp_spec = self.dev._buf("hp_spec_%d" % t, lambda: pinned((t, hid), free=True))
+                    trig_fl = pinned((1,), np.int64, free=True)
+                    trig_fl[:] = 0
+                    prog.keep.append(trig_fl)
+
+                    def side():
+                        z = lambda *sh: P.lazy_zeros(sh)  # noqa: E731
+                        hn = self.dev._tmp("sp_hn", lambda: z(t, HD))
+                        lo = self.dev._tmp("sp_lo", lambda: z(t, lr))
+                        loa = self.dev._tmp("sp_loa", lambda: z(t, lr))
+                        g = self.dev._tmp("sp_g", lambda: z(t, HD))
+                        pmix = self.dev._tmp("sp_mix", lambda: z(t, hid))
+                        pre = "blk.%d.hc_ffn" % (i + 1)
+                        prog.emit(P.HC_NORM, prog.names["H"], self.m.F(pre + "_norm.weight"), hn, t, hc,
+                                  hid, cfg.rms_norm_eps)
+                        md = self.m.K(pre + "_down.weight")
+                        wd, td = self.dev.dense(pre + "_down.weight")
+                        prog.emit(P.KQ_LINEAR, None, None, None, hn, wd, td, md.rows, md.cols, t, lo)
+                        prog.emit(P.HC_ACT, lo, loa, t * lr, 1.0 / hc)
+                        mu = self.m.K(pre + "_up.weight")
+                        wu, tu = self.dev.dense(pre + "_up.weight")
+                        prog.emit(P.KQ_LINEAR, None, None, None, loa, wu, tu, mu.rows, mu.cols, t, g)
+                        prog.emit(P.HC_MIX, hn, g, pmix, t, hc, hid)
+                        prog.emit(P.SIGNAL, trig_fl, prog.slot("seq"), pmix, hp_spec, hp_spec.nbytes)
+
+                    spec = (gw, hp_spec, trig_fl)
+                else:
+                    spec = (gw, None, None)
+            elif i == self.dev.L - 1:
+                # Last layer: no next layer to prefetch, but keep invariant core-to-row assignment
+                spec = (None, None, None, False)
+        self.dev._moe_split(prog, i, xb["src"], idx, val, slog, out, cold=self.colds.pop(i, None),
+                            side=side, spec=spec)
 
     def emit_attn_qsa(self, prog, q, base, scores, out, t, pos, sel, cnt, maxsel, form=0):
         cfg = self.m.cfg
@@ -177,6 +227,13 @@ class Qwen4GPU(QwenGPU):
     """Qwen3.8-Flash-Next (a Qwen4CPU) on the GPU; see the module text."""
 
     f20_first = False       # (its kernels read no F20 rows)
+
+    def spec_router(self, i):
+        """Layer i's float32 router weight on the host for speculative cold-expert prefetch."""
+        sw = self.__dict__.setdefault("_spec_w", {})
+        if i not in sw:
+            sw[i] = np.ascontiguousarray(self.model.G("blk.%d.ffn_gate_inp.weight" % i), np.float32)
+        return sw[i]
 
     def __init__(self, model, hot_gb=None, counts=None, graph=True, ctx=None, free0=None):
         L = model.cfg.num_hidden_layers
@@ -346,9 +403,9 @@ class Qwen4GPU(QwenGPU):
         if self.hot_cache is not None:
             self.hot_cache.due = True
 
-    def group(self, tokens, pos, size=None, verify=False, fetch=False, media=None):
+    def group(self, tokens, pos, size=None, verify=False, fetch=False, media=None, want_xn=True):
         """Run tokens from position pos as one group (see QwenGPU.group).
-        Return the input of the head of each token."""
+        Return the input of the head of each token (or None when not want_xn)."""
         t = len(tokens)
         size = size or t
         # (the pool first: _warm_on can free the programs of a prompt, this one too once made; a
@@ -365,7 +422,8 @@ class Qwen4GPU(QwenGPU):
         self._inputs(prog, g, list(tokens), pos, media)
         g.bind(self._params(pos, size, t), self.cache_dev, scratch=("scores", "qsa_scratch"))
         g.run()
-        g.download("xn")
+        if want_xn:
+            g.download("xn")
         hidden = self.cfg.hidden_size
         self.last = g.mirror.buffer_of(prog.names["xn"]).ptr + (t - 1) * hidden * 4
         self.last_prog = (prog, g)
@@ -374,7 +432,10 @@ class Qwen4GPU(QwenGPU):
             self._pending = (prog, pos, list(tokens), snap)
         else:
             self.cache.n = pos + t
-        return prog.names["xn"][:t].copy()
+        return prog.names["xn"][:t].copy() if want_xn else None
+
+    def verify(self, tokens, pos):
+        return self.group(tokens, pos, verify=True, want_xn=False)
 
     def prefill(self, ids, pos=0, streams=False, media=None):
         """Run a prompt from position pos. Return the input of the head of
@@ -438,10 +499,12 @@ class Qwen4GPU(QwenGPU):
         self._used(t, "mtp_progs")
         return e
 
-    def mtp(self, Hs, ids, pos):
+    _mtp_want_h = True
+
+    def mtp(self, Hs, ids, pos, want_h=True):
         """The MTP layer on rows j = the streams at pos + j - 1 (Hs, host
         rows) and the token at pos + j. logits() then gives the drafts.
-        Return the streams of the layer (host rows)."""
+        Return the streams of the layer (host rows, or None when not want_h)."""
         cfg = self.cfg
         t = len(ids)
         size = next((s for s in (1, 2, 4, 8, 16, 64, 128, 256) if s >= t), None)
@@ -468,7 +531,8 @@ class Qwen4GPU(QwenGPU):
             kw["%s.%d" % (nm, L)] = a
         g.bind(kw, self.cache_dev, scratch=("scores",))
         g.run()
-        g.download("H")
+        if want_h:
+            g.download("H")
         if self.hot_cache is not None:
             if size == 1:
                 k = cfg.top_k
@@ -479,9 +543,9 @@ class Qwen4GPU(QwenGPU):
         self.last = g.mirror.buffer_of(prog.names["xn"]).ptr + (t - 1) * cfg.hidden_size * 4
         self._mtp_last = self.last      # (the head of the drafts: _draft_head)
         self.rows = t
-        return prog.names["H"][:t].copy()
+        return prog.names["H"][:t].copy() if want_h else None
 
-    def mtp_rows(self, Hs, ids, pos):
+    def mtp_rows(self, Hs, ids, pos, want_h=True):
         """The MTP layer on the rows of a prompt (as mtp, any count): mixed
         groups of up to MTP_MIX rows (the experts on the tensor cores by
         expert, the cold ones on the CPU, as the prompt's groups) where they
@@ -497,7 +561,7 @@ class Qwen4GPU(QwenGPU):
                 hm = self.mtp_mix(Hs[c0:c1], ids[c0:c1], pos + c0, size)
             else:
                 c1 = c0 + min(rem, 256)
-                hm = self.mtp(Hs[c0:c1], ids[c0:c1], pos + c0)
+                hm = self.mtp(Hs[c0:c1], ids[c0:c1], pos + c0, want_h=want_h and c1 == n)
             c0 = c1
         return hm
 
@@ -588,12 +652,13 @@ class Qwen4GPU(QwenGPU):
         cfg = self.cfg
         ctx = cfg.ple_ngram - 1
         self.cache.ple_ids = np.concatenate([ple_ids, np.asarray(ids[:n], np.int64)])[-ctx:].copy()
-        mir = self.g.mirror
-        for i, old in ple_conv.items():
-            gn = prog.names["gn.%d" % i]
-            mir.buffer_of(gn).download(gn)
-            new = np.ascontiguousarray(np.concatenate([old, gn[:n]])[-old.shape[0]:])
-            self.cache_dev.buffer(self.cache.ple_conv[i]).upload(new)
+        if n < len(ids):
+            mir = self.g.mirror
+            for i, old in ple_conv.items():
+                gn = prog.names["gn.%d" % i]
+                mir.buffer_of(gn).download(gn)
+                new = np.ascontiguousarray(np.concatenate([old, gn[:n]])[-old.shape[0]:])
+                self.cache_dev.buffer(self.cache.ple_conv[i]).upload(new)
 
     def _draft_head(self, x=None):
         """True when the logits are those of the MTP layer's last run (or of host rows x, its drafts)

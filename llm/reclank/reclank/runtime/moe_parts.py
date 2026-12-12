@@ -319,10 +319,12 @@ class ExpertParts:
             return None
         return cls(mats, E, hidden, inner, part_cpus(), on_node=on_node)
 
-    def program(self, i, t, k, hf, ids, val, out, kcount, flags, bufs):
+    def program(self, i, t, k, hf, ids, val, out, kcount, flags, bufs, inline_spec=None):
         """The CPU program of the cold experts of layer i: GP_RUN_PARTS (the
         flat team of the parts, pinned) and GP_KQ_MOE_PART. bufs: a dict for
-        the scratch that the layers share (they run one at a time)."""
+        the scratch that the layers share (they run one at a time).
+        inline_spec: optional (next_i, gate_f32, mp_next, fl_cur2, fl_next_in)
+        for fused inline next-layer prefetch inside the same OpenMP region (flag 8192)."""
         hidden, inner, E = self.hidden, self.inner, self.E
         act2 = bufs.get("act2")
         w = 2 * inner if self.e3 else inner     # (KQ_E3: the outputs of gate and up)
@@ -339,20 +341,26 @@ class ExpertParts:
             scr.append(a)
         q = P.Program()
         q.emit(P.RUN_PARTS, self.nparts, self.team, self.cpus_arr)
+        extra = ()
+        if inline_spec is not None:
+            next_i, gate_next, mp_next, fl_cur2, fl_next_in = inline_spec
+            flags |= 8192
+            extra = (gate_next, self.pm[next_i], mp_next, fl_cur2, fl_next_in)
         q.emit(P.KQ_MOE_PART, hf, ids, val, t, k, E, self.pm[i], hidden, inner, self.gu_arr, self.dn_arr,
                act2, out, self.nparts, self.team, kcount, flags,
-               np.array([a.ctypes.data for a in scr], dtype=np.int64))
+               np.array([a.ctypes.data for a in scr], dtype=np.int64), *extra)
         q.keep += scr
         return q.finish()
 
-    def program_spec(self, i, k, hf, gate, bias, mp, cur=None, nxt=None):
-        """The prefetch of layer i's cold experts (flag 4096 of GP_KQ_MOE_PART, DeepSeek V4.1 steps):
-        layer i's router (gate bf16 [E, hidden], bias) on hf (the layer before's input), the top k that
-        mp (the host copy of the GPU's slots) does not hold, each part's rows of them read until nxt
-        (layer i's task's flag in) reaches cur (the value of the last task's flag out)."""
+    def program_spec(self, i, k, hf, gate, bias, mp, cur=None, nxt=None, t=1):
+        """The prefetch of layer i's cold experts (flag 4096 of GP_KQ_MOE_PART):
+        layer i's router (gate bf16 [E, hidden] + bias for DeepSeek V4.1, or gate f32 [E, hidden]
+        with bias=None for Qwen4) on hf (t rows), the top cold experts that mp (the host copy of
+        the GPU's slots) does not hold, each part's rows of them read until nxt (layer i's task's
+        flag in) reaches cur (the value of the triggering flag)."""
         q = P.Program()
         q.emit(P.RUN_PARTS, self.nparts, self.team, self.cpus_arr)
-        q.emit(P.KQ_MOE_PART, hf, None, None, 1, k, self.E, self.pm[i], self.hidden, self.inner, self.gu_arr,
+        q.emit(P.KQ_MOE_PART, hf, None, None, t, k, self.E, self.pm[i], self.hidden, self.inner, self.gu_arr,
                self.dn_arr, None, None, self.nparts, self.team, None, 4096, None, gate, bias, mp, cur, nxt)
         return q.finish()
 

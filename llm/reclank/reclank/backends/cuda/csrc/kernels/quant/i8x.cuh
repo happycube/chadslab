@@ -369,6 +369,9 @@ static void kq_ft_launch_t(int64_t t, unsigned grid, cudaStream_t s, const gp_re
 }
 void kq_ft_launch(int type, int64_t t, int64_t rows, cudaStream_t s, const gp_rec *dr, const int64_t *denv,
                          const int8_t *xq, const float *xs, int m);
+int kq_multi_q8r_on(void);
+void kq_multi_q8r_launch(int64_t t, int64_t total_rows, cudaStream_t s, const gp_rec *dr, const int64_t *denv,
+                         const int8_t *xq, const float *xs);
 
 /* ---------- two rows a warp (Q4_0, a small group) ----------
  * The Q4_0 branch of kq_rows_i8 on the rows w0 and w1 at once: each row

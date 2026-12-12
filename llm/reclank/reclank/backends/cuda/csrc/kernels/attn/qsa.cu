@@ -73,6 +73,9 @@ __global__ void __launch_bounds__(128) k_qsa_qprep(const gp_rec *r, const int64_
     PDL_START();
     __shared__ float q[8 * 256];
     int jl = blockIdx.x, j = j0 + jl, heads = DI(10), d = DI(11), rot = DI(14);
+    if ((di(r, e, 8) + j + 1) / DI(12) <= DI(13)) {
+        return;
+    }
     const float *iq = DP(const float, 0) + (size_t)j * heads * d;
     for (int i = threadIdx.x; i < heads * d; i += blockDim.x) {
         q[i] = iq[i];
@@ -100,6 +103,9 @@ __global__ void __launch_bounds__(128) k_qsa_score_tc(const gp_rec *r, const int
     int q0 = blockIdx.y * 16 + warp * 4;
     int jlast = min(rows, (int)blockIdx.y * 16 + 16) - 1;
     int64_t nbb = (pos + j0 + jlast + 1) / ratio;      /* the blocks of the last query */
+    if (nbb <= DI(13)) {
+        return;
+    }
     const __half *qb = (const __half *)DP(uint8_t, 20);
     size_t qrow = (size_t)heads * d * 2;
     uint32_t ah[8][4], al[8][4];
@@ -343,6 +349,79 @@ __global__ void k_kq_multi(const gp_rec *r, const int64_t *e, int skip_bt)
         if (threadIdx.x % 32 == 0) {
             DP(float, 7 + 4 * m)[(size_t)j * rows + row] = v;
         }
+    }
+}
+
+/* Dedicated low-register F32 GP_KQ_MULTI (RECLANK_GPU_KQ_MULTI_F32=0 to disable).
+ * 2 warps/block (64 threads -> 129 blocks for 257-row MoE router, saturating all SMs) and reads
+ * each float4 weight once across all NT tokens (t <= 4). */
+int kq_multi_f32_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_KQ_MULTI_F32");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
+template <int NT>
+__global__ void __launch_bounds__(64, 16)
+k_kq_multi_f32(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    int row = blockIdx.x * 2 + (threadIdx.x >> 5);
+    const int n = DI(3), cols = DI(1), t = DI(2), lane = threadIdx.x & 31;
+    int m = 0;
+    while (m < n && row >= DI(6 + 4 * m)) {
+        row -= DI(6 + 4 * m);
+        ++m;
+    }
+    if (m >= n) {
+        return;
+    }
+    const int rows = DI(6 + 4 * m);
+    const float4 *w4 = (const float4 *)(DP(const float, 4 + 4 * m) + (size_t)row * cols);
+    const float *x = DP(const float, 0);
+    float sum[NT];
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        sum[j] = 0.f;
+    }
+    const int c4 = cols >> 2;
+    for (int k = lane; k < c4; k += 32) {
+        const float4 a = w4[k];
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            if (NT == 1 || j < t) {
+                const float4 b = ((const float4 *)(x + (size_t)j * cols))[k];
+                sum[j] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            }
+        }
+    }
+    float *out = DP(float, 7 + 4 * m) + row;
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        float v = sum[j];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+        }
+        if (lane == 0 && (NT == 1 || j < t)) {
+            out[(size_t)j * rows] = v;
+        }
+    }
+}
+
+void kq_multi_f32_launch(int64_t t, int64_t rows, cudaStream_t s, const gp_rec *dr, const int64_t *denv)
+{
+    unsigned grid = (unsigned)cdiv(rows, 2);
+    if (t <= 1) {
+        k_kq_multi_f32<1><<<grid, 64, 0, s>>>(dr, denv);
+    } else if (t == 2) {
+        k_kq_multi_f32<2><<<grid, 64, 0, s>>>(dr, denv);
+    } else {
+        k_kq_multi_f32<4><<<grid, 64, 0, s>>>(dr, denv);
     }
 }
 

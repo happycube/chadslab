@@ -126,20 +126,25 @@ static int attn_launch(const gg_prog *g, const gp_rec *r, const gp_rec *dr,
         *bad = 1;
         return 0;
     }
-    if ((r->op == GP_ATTN_QC || r->op == GP_ATTN_Q8 || r->op == GP_ATTN_V8) && r->tag[11] == GP_T_NONE &&
+    const bool qsa_fdq = r->op == GP_ATTN_QSA && hlit(r, 10, bad) == 1 &&
+                         (r->tag[15] == GP_T_NONE || hlit(r, 15, bad) <= 2);
+    if ((((r->op == GP_ATTN_QC || r->op == GP_ATTN_Q8 || r->op == GP_ATTN_V8) && r->tag[11] == GP_T_NONE) || qsa_fdq) &&
         hd == 256 && (qh == 8 * kvh || qh == 6 * kvh) && fd_on() && (size_t)qh * FD_PARTS * 258 <= GG_PART_FLOATS) {
-        /* Qwen3.5 / 3.6: 8 query heads a key head (k_attn_fdq; the int8
-         * caches too); Qwen3.8-27B: 6 (24 by 4; it took k_attn_part, 256 chunks
+        /* Qwen3.5 / 3.6 / 4: 8 query heads a key head (k_attn_fdq; the int8
+         * and QSA int16/int8 caches too); Qwen3.8-27B: 6 (24 by 4; it took k_attn_part, 256 chunks
          * of 36 KB of shared memory each: 126 us a layer at 60 keys on a P6000) */
         dim3 grid((unsigned)kvh, FD_PARTS);
         const bool g6 = qh == 6 * kvh;
-        if (r->op == GP_ATTN_Q8) {
+        const int64_t qform = qsa_fdq ? (r->tag[15] == GP_T_NONE ? 0 : hlit(r, 15, bad)) : -1;
+        const bool k8 = r->op == GP_ATTN_Q8 || qform == 1;
+        const bool v8 = r->op == GP_ATTN_Q8 || r->op == GP_ATTN_V8 || qform == 1 || qform == 2;
+        if (k8 && v8) {
             if (g6) {
                 k_attn_fdq<true, true, 6><<<grid, 256, 0, gg_stream>>>(dr, denv, g->part);
             } else {
                 k_attn_fdq<true, true><<<grid, 256, 0, gg_stream>>>(dr, denv, g->part);
             }
-        } else if (r->op == GP_ATTN_V8) {
+        } else if (v8) {
             if (g6) {
                 k_attn_fdq<false, true, 6><<<grid, 256, 0, gg_stream>>>(dr, denv, g->part);
             } else {

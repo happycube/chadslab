@@ -324,12 +324,50 @@ __global__ void __launch_bounds__(256) k_hc_pre_up(const gp_rec *r, const int64_
         }
     }
     __syncthreads();
+    const size_t rb = kq_row_bytes(KQ_BF12, lr);
+    const float *hn = DP(const float, 0);
+    if (lr <= 256) {
+        /* 16 lanes per output column (2 columns per warp): 100% warp utilization for lr == 256 */
+        const int c = blockIdx.x * 16 + threadIdx.x / 16, lane = threadIdx.x & 15, h = lane & 1;
+        if (c >= hid) {
+            return;
+        }
+        float acc[HC_PRE_T] = {0.f, 0.f, 0.f, 0.f};
+        const int c0 = 16 * lane;
+        for (int s = 0; s < hc; ++s) {
+            const uint8_t *w = DP(const uint8_t, 2) + (size_t)(s * hid + c) * rb;
+            float g[HC_PRE_T] = {0.f, 0.f, 0.f, 0.f};
+            if (c0 < lr) {
+                uint4 L = *(const uint4 *)(w + c0);
+                uint4 H = *(const uint4 *)(w + lr + 16 * (c0 >> 5));
+                uint32_t pw[8];
+                kq_bf12_dec16(L, H, w[lr + lr / 2 + (c0 >> 5)], h, pw);
+                hc_fma16<HC_PRE_T>(pw, la, lr, c0, t, g);
+            }
+            #pragma unroll
+            for (int j = 0; j < HC_PRE_T; ++j) {
+                float v = g[j];
+                #pragma unroll
+                for (int o = 8; o > 0; o >>= 1) {
+                    v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+                }
+                if (j < t) {
+                    acc[j] += hc_sig(v) * hn[((size_t)j * hc + s) * hid + c];
+                }
+            }
+        }
+        if (lane == 0) {
+            for (int j = 0; j < t; ++j) {
+                DP(float, 4)[(size_t)j * hid + c] = acc[j] / (float)hc;
+            }
+        }
+        (void)HD;
+        return;
+    }
     const int c = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32, h = lane & 1;
     if (c >= hid) {
         return;
     }
-    const size_t rb = kq_row_bytes(KQ_BF12, lr);
-    const float *hn = DP(const float, 0);
     float acc[HC_PRE_T] = {0.f, 0.f, 0.f, 0.f};
     for (int s = 0; s < hc; ++s) {
         const uint8_t *w = DP(const uint8_t, 2) + (size_t)(s * hid + c) * rb;
@@ -358,4 +396,229 @@ __global__ void __launch_bounds__(256) k_hc_pre_up(const gp_rec *r, const int64_
         }
     }
     (void)HD;
+}
+
+/* Compact NT-specialized planar Q8_0 FMA without float wv[16]: decodes 4 int8s per float4 on the fly. */
+template <int NT>
+static __device__ __forceinline__ void hc_q8_fma16_nt(uint4 q, float d, const float *x, int cols,
+                                                      int c, int t, float *sum)
+{
+    const uint32_t qq[4] = {q.x, q.y, q.z, q.w};
+    const int k = c >> 4, sw = (k >> 1) & 3;
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        if (NT == 1 || j < t) {
+            const float4 *x4 = (const float4 *)(x + (size_t)j * cols) + 4 * k;
+            float s = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 a = x4[i ^ sw];
+                const uint32_t w4 = qq[i];
+                s = fmaf((float)(int8_t)(w4 & 255), a.x, s);
+                s = fmaf((float)(int8_t)((w4 >> 8) & 255), a.y, s);
+                s = fmaf((float)(int8_t)((w4 >> 16) & 255), a.z, s);
+                s = fmaf((float)(int8_t)(w4 >> 24), a.w, s);
+            }
+            sum[j] = fmaf(d, s, sum[j]);
+        }
+    }
+}
+
+/* Planar Q8_0 (KQ_Q8_R) variant of GP_HC_PRE, specialized on NT (1, 2, 4).
+ * Handles Q8_R down and up weights, plus either Q8_R (inj_q8 != 0) or F32 inject weights. */
+template <int NT>
+__global__ void __launch_bounds__(256) k_hc_pre_down_q8_t(const gp_rec *r, const int64_t *e, int inj_q8)
+{
+    PDL_START();
+    extern __shared__ float hx[];               /* t x hid */
+    const int t = DI(7), hc = DI(8), hid = DI(9), lr = DI(10), s = blockIdx.y;
+    const int ni = DP(const float, 3) != NULL ? hc : 0, rows = lr + ni, HD = hc * hid;
+    const float *hn = DP(const float, 0);
+    for (int i = threadIdx.x; i < t * hid / 4; i += 256) {
+        int j = i / (hid / 4), c = i % (hid / 4);
+        ((float4 *)hx)[j * (hid / 4) + hc_sw4(c)] = ((const float4 *)(hn + ((size_t)j * hc + s) * hid))[c];
+    }
+    __syncthreads();
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= rows) {
+        return;
+    }
+    float sum[NT];
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        sum[j] = 0.f;
+    }
+    if (row < lr || inj_q8) {
+        const size_t rb = kq_row_bytes(KQ_Q8_R, HD);
+        const uint8_t *w = (row < lr ? DP(const uint8_t, 1) + (size_t)row * rb
+                                     : DP(const uint8_t, 3) + (size_t)(row - lr) * rb);
+        const __half *ds = (const __half *)(w + HD);
+        for (int c0 = s * hid + 16 * lane; c0 < (s + 1) * hid; c0 += 512) {
+            uint4 q = *(const uint4 *)(w + c0);
+            float d = __half2float(ds[c0 >> 5]);
+            hc_q8_fma16_nt<NT>(q, d, hx, hid, c0 - s * hid, t, sum);
+        }
+    } else {
+        const float *w = DP(const float, 3) + (size_t)(row - lr) * HD + (size_t)s * hid;
+        for (int c = 4 * lane; c < hid; c += 128) {
+            float4 a = *(const float4 *)(w + c);
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                if (NT == 1 || j < t) {
+                    float4 b = ((const float4 *)(hx + (size_t)j * hid))[hc_sw4(c / 4)];
+                    sum[j] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        float v = sum[j];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+        }
+        if (lane == 0 && (NT == 1 || j < t)) {
+            DP(float, 6)[((size_t)s * t + j) * rows + row] = v;
+        }
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256) k_hc_pre_up_q8_t(const gp_rec *r, const int64_t *e)
+{
+    PDL_START();
+    extern __shared__ float la[];               /* t x lr */
+    const int t = DI(7), hc = DI(8), hid = DI(9), lr = DI(10);
+    const int ni = DP(const float, 3) != NULL ? hc : 0, rows = lr + ni;
+    const float scale = df(r, e, 11);
+    const float *part = DP(const float, 6);
+    for (int i = threadIdx.x; i < t * lr; i += 256) {
+        int j = i / lr, q = i % lr;
+        float v = 0.f;
+        for (int s = 0; s < hc; ++s) {
+            v += part[((size_t)s * t + j) * rows + q];
+        }
+        v *= scale;
+        la[j * lr + 4 * hc_sw4(q / 4) + q % 4] = v * hc_sig(v);
+    }
+    if (blockIdx.x == 0 && ni > 0) {
+        for (int i = threadIdx.x; i < t * ni; i += 256) {
+            int j = i / ni, q = i % ni;
+            float v = 0.f;
+            for (int s = 0; s < hc; ++s) {
+                v += part[((size_t)s * t + j) * rows + lr + q];
+            }
+            DP(float, 5)[(size_t)j * hc + q] = v;
+        }
+    }
+    __syncthreads();
+    const size_t rb = kq_row_bytes(KQ_Q8_R, lr);
+    const float *hn = DP(const float, 0);
+    if (lr <= 256) {
+        const int c = blockIdx.x * 16 + (threadIdx.x >> 4), lane = threadIdx.x & 15;
+        if (c >= hid) {
+            return;
+        }
+        float acc[NT];
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            acc[j] = 0.f;
+        }
+        const int c0 = 16 * lane;
+        for (int s = 0; s < hc; ++s) {
+            const uint8_t *w = DP(const uint8_t, 2) + (size_t)(s * hid + c) * rb;
+            const __half *ds = (const __half *)(w + lr);
+            float g[NT];
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                g[j] = 0.f;
+            }
+            if (c0 < lr) {
+                uint4 q = *(const uint4 *)(w + c0);
+                float d = __half2float(ds[c0 >> 5]);
+                hc_q8_fma16_nt<NT>(q, d, la, lr, c0, t, g);
+            }
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                float v = g[j];
+                #pragma unroll
+                for (int o = 8; o > 0; o >>= 1) {
+                    v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+                }
+                if (NT == 1 || j < t) {
+                    acc[j] += hc_sig(v) * hn[((size_t)j * hc + s) * hid + c];
+                }
+            }
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                if (NT == 1 || j < t) {
+                    DP(float, 4)[(size_t)j * hid + c] = acc[j] / (float)hc;
+                }
+            }
+        }
+        return;
+    }
+    const int c = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (c >= hid) {
+        return;
+    }
+    float acc[NT];
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        acc[j] = 0.f;
+    }
+    for (int s = 0; s < hc; ++s) {
+        const uint8_t *w = DP(const uint8_t, 2) + (size_t)(s * hid + c) * rb;
+        const __half *ds = (const __half *)(w + lr);
+        float g[NT];
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            g[j] = 0.f;
+        }
+        for (int c0 = 16 * lane; c0 < lr; c0 += 512) {
+            uint4 q = *(const uint4 *)(w + c0);
+            float d = __half2float(ds[c0 >> 5]);
+            hc_q8_fma16_nt<NT>(q, d, la, lr, c0, t, g);
+        }
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            float v = g[j];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+            }
+            if (NT == 1 || j < t) {
+                acc[j] += hc_sig(v) * hn[((size_t)j * hc + s) * hid + c];
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            if (NT == 1 || j < t) {
+                DP(float, 4)[(size_t)j * hid + c] = acc[j] / (float)hc;
+            }
+        }
+    }
+}
+
+void hc_pre_q8_launch(const gp_rec *dr, const int64_t *denv, int64_t t, int64_t hc, int64_t hid,
+                      int64_t lr, int64_t rows, int inj_q8, cudaStream_t s)
+{
+    dim3 gd((unsigned)cdiv(rows, 8), (unsigned)hc);
+    unsigned gu = (unsigned)cdiv(hid, lr <= 256 ? 16 : 8);
+    size_t sm_d = (size_t)(t * hid * 4), sm_u = (size_t)(t * lr * 4);
+    if (t <= 1) {
+        k_hc_pre_down_q8_t<1><<<gd, 256, sm_d, s>>>(dr, denv, inj_q8);
+        k_hc_pre_up_q8_t<1><<<gu, 256, sm_u, s>>>(dr, denv);
+    } else if (t == 2) {
+        k_hc_pre_down_q8_t<2><<<gd, 256, sm_d, s>>>(dr, denv, inj_q8);
+        k_hc_pre_up_q8_t<2><<<gu, 256, sm_u, s>>>(dr, denv);
+    } else {
+        k_hc_pre_down_q8_t<HC_PRE_T><<<gd, 256, sm_d, s>>>(dr, denv, inj_q8);
+        k_hc_pre_up_q8_t<HC_PRE_T><<<gu, 256, sm_u, s>>>(dr, denv);
+    }
 }

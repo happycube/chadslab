@@ -102,3 +102,5 @@ __device__ __forceinline__ void hc_fma16(const uint32_t *p, const float *x, int 
 }
 __global__ void __launch_bounds__(256) k_hc_pre_down(const gp_rec *r, const int64_t *e);
 __global__ void __launch_bounds__(256) k_hc_pre_up(const gp_rec *r, const int64_t *e);
+void hc_pre_q8_launch(const gp_rec *dr, const int64_t *denv, int64_t t, int64_t hc, int64_t hid,
+                      int64_t lr, int64_t rows, int inj_q8, cudaStream_t s);

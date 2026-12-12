@@ -118,8 +118,22 @@ extern "C" int rc_gpu_mix_stats(double *out, int max)
 typedef struct {
     uint8_t *buf[2];
     cudaEvent_t ev[2];
+    cudaEvent_t cev;
     int cur, init;
 } gg_stager;
+
+static size_t gg_cache_chunk(void)
+{
+    static int init = 0;
+    static size_t n = 0;
+    if (!init) {
+        const char *v = getenv("RECLANK_GPU_CACHE_CHUNK_KB");
+        int kb = v ? atoi(v) : 256;
+        n = kb > 0 ? (size_t)kb * 1024u : 0;
+        init = 1;
+    }
+    return n;
+}
 
 static int gg_stage_on(void)
 {
@@ -244,13 +258,34 @@ static int gg_is_pinned(const void *src)
 }
 
 /* Copy n bytes from host src (pageable, or registered) to device dst on
- * stream st. direct: a registered src goes as DMA with no staging (the
- * copies of a prompt group). The copies of HotCache in the decode stay
- * staged: DMA at the full rate of the bus delayed the small transfers of
- * the steps (Qwen3.8 MTP 66.7 -> 58.8 tok/s). */
+ * stream st. direct: 1 sends a registered src as one DMA (prompt groups);
+ * 2 paces a registered src in RECLANK_GPU_CACHE_CHUNK_KB chunks (default 256)
+ * so HotCache copies do not saturate the H2D copy engine and stall small step
+ * or MTP uploads (0 disables pacing); 0 always stages. */
 static int gg_h2d_staged(gg_stager *sg, void *dst, const void *src, size_t n, cudaStream_t st,
                          int direct = 0)
 {
+    if (direct == 2 && gg_stage_on() && gg_is_pinned(src)) {
+        size_t ch = gg_cache_chunk();
+        if (!ch) {
+            return cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, st) == cudaSuccess ? 0 : -1;
+        }
+        if (!sg->cev) {
+            if (cudaEventCreateWithFlags(&sg->cev, cudaEventDisableTiming) != cudaSuccess) {
+                return -1;
+            }
+        }
+        for (size_t off = 0; off < n; off += ch) {
+            size_t len = n - off < ch ? n - off : ch;
+            if (cudaMemcpyAsync((uint8_t *)dst + off, (const uint8_t *)src + off, len,
+                                cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                cudaEventRecord(sg->cev, st) != cudaSuccess ||
+                cudaEventSynchronize(sg->cev) != cudaSuccess) {
+                return -1;
+            }
+        }
+        return 0;
+    }
     if (!gg_stage_on() || (direct && gg_is_pinned(src))) {
         return cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, st) == cudaSuccess ? 0 : -1;
     }
@@ -655,10 +690,11 @@ static void *gg_cworker(void *arg)
         int bad = 0;
         for (int k = 0; k < j.count && !bad; ++k) {
             const int64_t *q = j.ranges + 3 * k;
-            /* (a page-locked source by DMA: the weightkeeper's segments that the caller registered; no
-             * memcpy by this thread beside the CPU's experts) */
+            /* (a page-locked source by paced DMA: the weightkeeper's segments that the caller registered;
+             * no memcpy by this thread beside the CPU's experts, and bounded H2D queue depth so step/MTP
+             * uploads are not stalled behind tens of MB of cache copies) */
             bad = gg_h2d_staged(&sg, (void *)(intptr_t)q[1], (const void *)(intptr_t)q[0],
-                                (size_t)q[2], gg_cstream, 1) != 0;
+                                (size_t)q[2], gg_cstream, 2) != 0;
         }
         for (int k = 0; k < j.npacks && !bad; ++k) {
             const int64_t *q = j.packs + 3 * k;

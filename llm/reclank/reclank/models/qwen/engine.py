@@ -75,7 +75,10 @@ def qwen4_chat(meta):
     force = settings.get("QWEN_CHAT", "")
     if force:
         return force == "qwen4"
-    return meta.get("model_type") == "qwen4_moe" or meta.get("reclank.chat") == "qwen4"
+    return (meta.get("model_type") == "qwen4_moe" or meta.get("reclank.chat") == "qwen4" or
+            meta.get("tokenizer.ggml.pre") == "qwen4" or
+            (meta.get("general.architecture") == "qwen4exp" and
+             meta.get("qwen4exp.embedding_length_per_layer_input") == 128))
 
 
 class QwenEngine(Engine):

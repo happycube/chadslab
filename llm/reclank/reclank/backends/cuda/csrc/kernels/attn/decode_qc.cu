@@ -227,10 +227,11 @@ __global__ void __launch_bounds__(256, 2) k_attn_fdq(const gp_rec *r, const int6
     const float *aq, *aks, *avs;
     const int16_t *akq, *avq;
     const int8_t *akq8, *avq8;
+    const int32_t *qrows = NULL;
     int n;
     size_t rs;
     {
-        /* the operands of GP_ATTN_QC */
+        /* the operands of GP_ATTN_QC / GP_ATTN_Q8 / GP_ATTN_V8 / GP_ATTN_QSA */
         aq = DP(const float, 0);
         akq = DP(const int16_t, 1);
         aks = DP(const float, 2);
@@ -238,7 +239,13 @@ __global__ void __launch_bounds__(256, 2) k_attn_fdq(const gp_rec *r, const int6
         akq8 = DP(const int8_t, 1);
         avq8 = DP(const int8_t, 3);
         avs = DP(const float, 4);
-        n = DI(10);
+        if (r->op == GP_ATTN_QSA) {
+            int c = DP(const int32_t, 13)[0];
+            n = c < 0 ? (int)(di(r, e, 11) + 1) : c;
+            qrows = c < 0 ? NULL : DP(const int32_t, 12);
+        } else {
+            n = DI(10);
+        }
         rs = (size_t)DI(8) * DI(9);
     }
     int kv = blockIdx.x, w = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -272,7 +279,9 @@ __global__ void __launch_bounds__(256, 2) k_attn_fdq(const gp_rec *r, const int6
         float v[8], vf[2][8], sv[2];
         #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            size_t o = (size_t)min(jb + kk, j1 - 1) * rs + off;
+            int idx = min(jb + kk, j1 - 1);
+            int kp = qrows != NULL ? qrows[idx] : idx;
+            size_t o = (size_t)kp * rs + off;
             float kf[8];
             if (KQ8) {
                 fd_i8x8(*(const uint2 *)(akq8 + o), kf);

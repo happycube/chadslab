@@ -507,15 +507,16 @@ class QwenMTPDrafter:
             from reclank.models.qwen.qwen38 import Qwen4MTPCache
             self.mcache = Qwen4MTPCache(dev.cfg, dev.cache.max_len)
 
-    def _rows(self, H, ids, pos):
+    def _rows(self, H, ids, pos, want_h=True):
         """Run the MTP layer on rows; return the draft of the last, its
         probability (1.0 with no stop), and the streams of the layer (of the
         last group)."""
         d = hm = None
         p = 1.0
+        wh = getattr(self.dev, "_mtp_want_h", False)
         if not self.mtp_cpu and hasattr(self.dev, "mtp_rows"):
             # (the rows of a prompt in mixed groups: Qwen4GPU.mtp_rows)
-            hm = self.dev.mtp_rows(H, ids, pos)
+            hm = self.dev.mtp_rows(H, ids, pos, want_h=want_h) if wh else self.dev.mtp_rows(H, ids, pos)
             if self.stop > 0:
                 tk, pr = self.dev.argmax(prob=True)
                 d, p = int(tk[0]), float(pr[0])
@@ -531,7 +532,8 @@ class QwenMTPDrafter:
                 if self.stop > 0:
                     p = float(1.0 / np.exp(lg - lg[d]).sum())
             else:
-                hm = self.dev.mtp(H[c0:c1], ids[c0:c1], pos + c0)
+                hm = (self.dev.mtp(H[c0:c1], ids[c0:c1], pos + c0, want_h=want_h and c1 == len(ids))
+                      if wh else self.dev.mtp(H[c0:c1], ids[c0:c1], pos + c0))
                 if self.stop > 0:
                     tk, pr = self.dev.argmax(prob=True)
                     d, p = int(tk[0]), float(pr[0])
@@ -553,11 +555,11 @@ class QwenMTPDrafter:
             return []
         ids, H, p0 = self.pend
         assert p0 + len(ids) - 1 == pos and ids[-1] == token, "the queued rows end at the token"
-        d, p, hm = self._rows(H, ids, p0)
+        d, p, hm = self._rows(H, ids, p0, want_h=n > 1)
         self.pend = None
         drafts = [d]
         while p >= self.stop and len(drafts) < n:
-            d, q, hm = self._rows(hm[-1:], drafts[-1:], pos + len(drafts))
+            d, q, hm = self._rows(hm[-1:], drafts[-1:], pos + len(drafts), want_h=len(drafts) + 1 < n)
             drafts.append(d)
             p *= q
         return drafts
@@ -565,5 +567,5 @@ class QwenMTPDrafter:
     def flush(self):
         if self.flush_rows and self.pend is not None and len(self.pend[0]) > 1:
             ids, H, p0 = self.pend
-            self._rows(H[:-1], ids[:-1], p0)
+            self._rows(H[:-1], ids[:-1], p0, want_h=False)
             self.pend = (ids[-1:], H[-1:], p0 + len(ids) - 1)

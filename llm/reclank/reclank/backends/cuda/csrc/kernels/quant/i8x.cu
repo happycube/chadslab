@@ -108,6 +108,45 @@ __global__ void k_kq_multi_i8(const gp_rec *r, const int64_t *e, const int8_t *x
  * the weights (a matrix of 17408 x 5120 took 90-100 us in any format, IQ1_S to Q6_K). NT: the tokens (1, 2,
  * 3, 4; KQ_G8 for 5 to 8). Each token adds its terms in the order of kq_rows_i8: the bits of the generic
  * kernels, and of a step for a token of a group. RECLANK_GPU_KQ_FT=0: the generic kernels. */
+/* Fast Q8_R dot product without the float32 xq==NULL fallback: compiles to ~32 regs (100% SM occupancy)
+ * and produces the exact same sums as kq_rows_i8(KQ_Q8_R, ...). */
+template <int NT>
+static __device__ __forceinline__ void kq_rows_q8r_fast(const uint8_t *w, const int8_t *xq,
+                                                        const float *xs, int cols, int t, float *res)
+{
+    const int lane = threadIdx.x & 31, np = cols >> 5;
+    const __half *d = (const __half *)(w + cols);
+    float sum[NT];
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        sum[j] = 0.f;
+    }
+    for (int c = 16 * lane; c < cols; c += 512) {
+        const uint4 q = *(const uint4 *)(w + c);
+        const float dc = __half2float(d[c >> 5]);
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            if (j < t) {
+                const uint4 xv = *(const uint4 *)(xq + (size_t)j * cols + c);
+                int si = rc_dp4a((int)q.x, (int)xv.x, 0);
+                si = rc_dp4a((int)q.y, (int)xv.y, si);
+                si = rc_dp4a((int)q.z, (int)xv.z, si);
+                si = rc_dp4a((int)q.w, (int)xv.w, si);
+                sum[j] += (float)si * (dc * xs[(size_t)j * np + (c >> 5)]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        float v = sum[j];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            v += __shfl_xor_sync(RC_FULL_MASK, v, o);
+        }
+        res[j] = v;
+    }
+}
+
 template <int FT, int NT>
 __global__ void __launch_bounds__(32 * KQ_RPB) k_kq_ft(const gp_rec *r, const int64_t *e, const int8_t *xq,
                                                       const float *xs, int m)
@@ -119,7 +158,9 @@ __global__ void __launch_bounds__(32 * KQ_RPB) k_kq_ft(const gp_rec *r, const in
     const uint8_t *w = DP(const uint8_t, m < 0 ? 4 : 4 + 4 * m) + (size_t)row * kq_row_bytes(FT, cols);
     float *out = DP(float, m < 0 ? 9 : 7 + 4 * m) + row;
     float res[NT];
-    if constexpr (kq_iq_c(FT)) {
+    if constexpr (FT == KQ_Q8_R) {
+        kq_rows_q8r_fast<NT>(w, xq, xs, cols, t, res);
+    } else if constexpr (kq_iq_c(FT)) {
         #pragma unroll
         for (int j = 0; j < NT; ++j) {
             res[j] = 0.f;
@@ -139,6 +180,69 @@ __global__ void __launch_bounds__(32 * KQ_RPB) k_kq_ft(const gp_rec *r, const in
             out[(size_t)j * rows] = res[j];
         }
     }
+    }
+}
+
+/* Single-launch homogeneous KQ_Q8_R GP_KQ_MULTI (RECLANK_GPU_KQ_MULTI_Q8R=0 to disable).
+ * Fuses all matrices of a Q8_R multi-projection (e.g. DeltaNet qkv+gate+beta+alpha, QSA q+k+v)
+ * into one kernel launch, eliminating tiny tail launches like 32-row beta/alpha. */
+int kq_multi_q8r_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_KQ_MULTI_Q8R");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
+template <int NT>
+__global__ void __launch_bounds__(32 * KQ_RPB, 8)
+k_kq_multi_q8r(const gp_rec *r, const int64_t *e, const int8_t *xq, const float *xs, int64_t total_rows)
+{
+    PDL_START();
+    const int n = DI(3), cols = DI(1), t = DI(2);
+    const size_t rb = kq_row_bytes(KQ_Q8_R, cols);
+    for (int64_t g_row = (int64_t)blockIdx.x * KQ_RPB + (threadIdx.x >> 5);
+         g_row < total_rows; g_row += (int64_t)gridDim.x * KQ_RPB) {
+        int row = (int)g_row, m = 0;
+        while (m < n && row >= DI(6 + 4 * m)) {
+            row -= DI(6 + 4 * m);
+            ++m;
+        }
+        if (m >= n) {
+            continue;
+        }
+        const int rows = DI(6 + 4 * m);
+        const uint8_t *w = DP(const uint8_t, 4 + 4 * m) + (size_t)row * rb;
+        float *out = DP(float, 7 + 4 * m) + row;
+        float res[NT];
+        kq_rows_q8r_fast<NT>(w, xq, xs, cols, t, res);
+        if ((threadIdx.x & 31) == 0) {
+            for (int j = 0; j < t && j < NT; ++j) {
+                out[(size_t)j * rows] = res[j];
+            }
+        }
+    }
+}
+
+void kq_multi_q8r_launch(int64_t t, int64_t total_rows, cudaStream_t s, const gp_rec *dr, const int64_t *denv,
+                         const int8_t *xq, const float *xs)
+{
+    unsigned grid = (unsigned)((total_rows + KQ_RPB - 1) / KQ_RPB);
+    if (kq_ft_grid_cap > 0 && grid > kq_ft_grid_cap) {
+        grid = kq_ft_grid_cap;
+    }
+    if (t <= 1) {
+        k_kq_multi_q8r<1><<<grid, 32 * KQ_RPB, 0, s>>>(dr, denv, xq, xs, total_rows);
+    } else if (t == 2) {
+        k_kq_multi_q8r<2><<<grid, 32 * KQ_RPB, 0, s>>>(dr, denv, xq, xs, total_rows);
+    } else if (t == 3) {
+        k_kq_multi_q8r<3><<<grid, 32 * KQ_RPB, 0, s>>>(dr, denv, xq, xs, total_rows);
+    } else if (t == 4) {
+        k_kq_multi_q8r<4><<<grid, 32 * KQ_RPB, 0, s>>>(dr, denv, xq, xs, total_rows);
+    } else {
+        k_kq_multi_q8r<KQ_G8><<<grid, 32 * KQ_RPB, 0, s>>>(dr, denv, xq, xs, total_rows);
     }
 }
 

@@ -1206,6 +1206,9 @@ _BPE_PRE = {
     # Qwen3.8-27B GGUF files have no tokenizer.json beside them)
     "qwen35": (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+"
                r"[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", False, {"type": "NFC"}),
+    # Qwen4-35B-A3B (llama.cpp's qwen4; tokenizer-compat/tokenizer.json: ignore_merges=True, no normalizer)
+    "qwen4": (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+"
+              r"[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", True, None),
     # Hy4-flash (llama.cpp's hy_v4; tencent/Hy4-flash tokenizer.json): three isolated splits in turn
     # (digits by 3, runs of CJK and kana, then the words), no normalizer
     "hy_v4": ((r"\p{N}{1,3}", "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
@@ -1270,6 +1273,12 @@ class GGUFSplit(GGUF):
 
     def raw(self, gname):
         return self._where[gname].raw(gname)
+
+    def advise_random(self, gname):
+        return self._where[gname].advise_random(gname)
+
+    def meta_strings(self, key):
+        return self.parts[0].meta_strings(key)
 
     def attach(self, path):
         """Add the tensors of another file (the MTP layer of a model in its own
@@ -1343,6 +1352,9 @@ class GGUFOverlay(GGUF):
 
     def advise_random(self, gname):
         return self._where[gname].advise_random(gname)
+
+    def meta_strings(self, key):
+        return self.base.meta_strings(key)
 
     def close(self):
         for p in self.parts:

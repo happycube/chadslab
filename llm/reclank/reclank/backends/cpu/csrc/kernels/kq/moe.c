@@ -121,6 +121,40 @@ static void kq_dot4_bf12(const uint8_t *w, size_t rb, int cols, const float *x, 
         out[(size_t)i * ost] = _mm512_reduce_add_ps(_mm512_add_ps(a[2 * i], a[2 * i + 1]));
     }
 }
+
+/* Four BF12 rows (rb bytes apart) on two float rows x0, x1: out0[i], out1[i],
+ * each the sums of kq_dot_bf12 in its order (the same bits); each BF12 group
+ * decoded once in registers for both tokens, no stack buffer. */
+static void kq_dot4_bf12_n2(const uint8_t *w, size_t rb, int cols,
+                            const float *x0, const float *x1,
+                            float *out0, float *out1)
+{
+    __m512 a0[8], a1[8];
+    for (int i = 0; i < 8; ++i) {
+        a0[i] = _mm512_setzero_ps();
+        a1[i] = _mm512_setzero_ps();
+    }
+    for (int g = 0; g < cols / 32; ++g) {
+        __m512 x0l = _mm512_loadu_ps(x0 + 32 * g), x0h = _mm512_loadu_ps(x0 + 32 * g + 16);
+        __m512 x1l = _mm512_loadu_ps(x1 + 32 * g), x1h = _mm512_loadu_ps(x1 + 32 * g + 16);
+        #pragma GCC unroll 4
+        for (int i = 0; i < 4; ++i) {
+            __m512i b = kq_bf12_group(w + (size_t)i * rb, cols, g);
+            __m512 wl = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(
+                            _mm512_castsi512_si256(b)), 16));
+            __m512 wh = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(
+                            _mm512_extracti64x4_epi64(b, 1)), 16));
+            a0[2 * i]     = _mm512_fmadd_ps(wl, x0l, a0[2 * i]);
+            a0[2 * i + 1] = _mm512_fmadd_ps(wh, x0h, a0[2 * i + 1]);
+            a1[2 * i]     = _mm512_fmadd_ps(wl, x1l, a1[2 * i]);
+            a1[2 * i + 1] = _mm512_fmadd_ps(wh, x1h, a1[2 * i + 1]);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        out0[i] = _mm512_reduce_add_ps(_mm512_add_ps(a0[2 * i], a0[2 * i + 1]));
+        out1[i] = _mm512_reduce_add_ps(_mm512_add_ps(a1[2 * i], a1[2 * i + 1]));
+    }
+}
 #endif
 
 static void kq_rows_bf12_f(const uint8_t *w, size_t rb, int nr, int cols, const float *x, size_t xst,
@@ -136,6 +170,13 @@ static void kq_rows_bf12_f(const uint8_t *w, size_t rb, int nr, int cols, const 
         /* one token (a decode step): four rows at a time */
         for (int i = 0; i < nr; i += 4) {
             kq_dot4_bf12(w + (size_t)i * rb, rb, cols, x, out + i, 1);
+        }
+        return;
+    }
+    if (dot4 && n == 2 && nr % 4 == 0) {
+        /* two tokens (MTP verify(2)): four rows x two tokens in registers */
+        for (int i = 0; i < nr; i += 4) {
+            kq_dot4_bf12_n2(w + (size_t)i * rb, rb, cols, x, x + xst, out + i, out + ost + i);
         }
         return;
     }
@@ -250,8 +291,14 @@ static void kq_moe_body(const int8_t *hq, const float *hs, const float *hm, cons
      * pair. x16 for the types of kq_x16s_ok (KQ_NVX too: kq_nvx_rows2), as the
      * hot experts of the GPU */
     const int rowsf = (act_flags & 64) != 0;
-    /* bit 7: the BF12 rows in register tiles (kq_rows_bf12_tile; DiffusionGemma) */
-    const int tile12 = (act_flags & 128) != 0;
+    /* bit 7: the BF12 rows in register tiles (kq_rows_bf12_tile; DiffusionGemma, and BF12 prompt groups) */
+    static int bf12_tile = -1;
+    int bt = __atomic_load_n(&bf12_tile, __ATOMIC_RELAXED);
+    if (bt < 0) {
+        const char *v = getenv("RECLANK_BF12_TILE");
+        bt = v ? atoi(v) != 0 : 1;
+        __atomic_store_n(&bf12_tile, bt, __ATOMIC_RELAXED);
+    }
     for (int i = 1; i < 12; i += 2) {
         if (mats[i - 1] != 0 && !kq_x16s_ok((int)mats[i], i % 6 == 5 ? inner : hidden)) {
             x2 = 0;
@@ -259,6 +306,7 @@ static void kq_moe_body(const int8_t *hq, const float *hs, const float *hm, cons
     }
     /* KQ_BF12 matrices read float32 rows: x (hf) and the act */
     const int bf12 = kq_mats_bf12(mats) && hf != NULL;
+    const int tile12 = ((act_flags & 128) != 0) || (bf12 && t >= 4 && bt);
     if (kq_mats_bf12(mats) && hf == NULL) {
         fprintf(stderr, "kq_moe_body: KQ_BF12 experts need the float32 rows of x (hf)\n");
         abort();
@@ -374,9 +422,11 @@ static void kq_moe_body(const int8_t *hq, const float *hs, const float *hm, cons
         aq2 = (int8_t *)ma_take(&p, (size_t)P * inner);
     }
     int *utmp = (int *)ma_take(&p, (size_t)(ne + 1) * 4);
+    const int all_bf12 = bf12 && G.type == KQ_BF12 && (U.w == NULL || U.type == KQ_BF12) && D.type == KQ_BF12 &&
+                         (!shared || (SG.type == KQ_BF12 && SU.type == KQ_BF12 && SD.type == KQ_BF12));
     /* KQ_NVX: tasks of 16 rows (a group) for all the matrices of the layer */
-    int ngu = G.type == KQ_NVX || G.type == KQ_Q4X ? 16 : 4;
-    int ndn = D.type == KQ_NVX || D.type == KQ_Q4X ? 16 : 4;
+    int ngu = G.type == KQ_NVX || G.type == KQ_Q4X ? 16 : (all_bf12 && inner % 16 == 0 ? 16 : 4);
+    int ndn = D.type == KQ_NVX || D.type == KQ_Q4X ? 16 : (all_bf12 && hidden % 16 == 0 ? 16 : 4);
     /* the sums of xn and an of a pair: one plane, or with x2 (KQ_NVX) both */
     const size_t xns = (size_t)(hidden / 16) * (x2 && ngu == 16 ? 2 : 1);
     const size_t ans = (size_t)(inner / 16) * (x2 && ndn == 16 ? 2 : 1);
@@ -444,6 +494,9 @@ static void kq_moe_body(const int8_t *hq, const float *hs, const float *hm, cons
             /* the float32 rows for the KQ_BF12 matrices (kq_rows_bf12_f), in de
              * as for exact; the int8 rows below for the others */
             memcpy(de + (size_t)q * hidden, hf + (size_t)j * hidden, (size_t)hidden * 4);
+            if (all_bf12) {
+                continue;
+            }
         }
         if (exact) {
             /* the float32 rows: in de, which the down matrix writes later */
@@ -630,6 +683,9 @@ static void kq_moe_body(const int8_t *hq, const float *hs, const float *hm, cons
                 kq_round_i16(a, inner);
             }
             continue;       /* the down matrix reads a (float32) */
+        }
+        if (all_bf12) {
+            continue;       /* KQ_BF12 down reads float32 a directly */
         }
         if (q16) {
             for (int g = 0; g < npi; ++g) {
