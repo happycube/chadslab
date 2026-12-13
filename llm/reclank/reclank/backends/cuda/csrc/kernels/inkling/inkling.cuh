@@ -87,7 +87,7 @@ __global__ void __launch_bounds__(32 * INK_AT_W) k_ink_attn(const gp_rec *r, con
 /* GP_INK_ATTN of a small group, G query heads a key head in a block (a block a (key head, query, range): INK_AT_NSG
  * ranges), the last range of each joining (rg: the GP_SIGMUL of the gate after it, or null) */
 #define INK_AT_NSG 16
-template <int G>
+template <int G, bool RPOW2 = false>
 __global__ void __launch_bounds__(32 * INK_AT_W, 2) k_ink_attn_g(const gp_rec *r, const int64_t *e, const gp_rec *rg);
 /* rg: the GP_SIGMUL after the record on its out (its gate, operand 1), or null */
 __global__ void __launch_bounds__(128) k_ink_attn_join(const gp_rec *r, const int64_t *e, int ns, const gp_rec *rg);
@@ -124,11 +124,16 @@ __global__ void INK_AR_BOUNDS k_ink_chain(const gp_rec *r0, const int64_t *e, in
  * a channel (H <= INK_RN_P INK_RN_T), two barriers of the grid. */
 #define INK_RN_T 96
 #define INK_RN_P 32
+/* Pascal (30 SMs): 16 blocks of 160 threads fit 1 block/SM (vs 32-on-30 2x tail) and cover H <= 2560 */
+#define INK_RN_TP 160
+#define INK_RN_PP 16
 /* the most rows of k_ink_resn's small groups (gridDim.y: a verify group of up to 3 drafts) */
 #define INK_RN_MAXT 4
-__global__ void __launch_bounds__(INK_RN_T) k_ink_resn(const gp_rec *r0, const int64_t *e, int cv, int ad, int nc,
-                                                     int nn);
-__global__ void __launch_bounds__(INK_RN_T) k_ink_mixn(const gp_rec *r0, const int64_t *e, int na, int nn);
+template <int NP, int NT_TH, int MQ>
+__global__ void __launch_bounds__(NT_TH) k_ink_resn(const gp_rec *r0, const int64_t *e, int cv, int ad, int nc,
+                                                    int nn);
+template <int NP, int NT_TH>
+__global__ void __launch_bounds__(NT_TH) k_ink_mixn(const gp_rec *r0, const int64_t *e, int na, int nn);
 
 /* The runner's router of a step (runner.cu ink_router): GP_KQ_LINEAR r of float32 rows (one token, E <= 128 of
  * them) and GP_ROUTER_SIG rs of its logits in one launch (k_kq_linear's blocks; the last's warp the choices). */
@@ -183,9 +188,12 @@ __global__ void __launch_bounds__(128, 2) k_ink_attn_tc(const gp_rec *r, const i
  * INK_AF_Q queries) with the G heads' rows of its queries, the keys in tiles of INK_AF_K staged as float32 */
 #define INK_AF_Q 8
 #define INK_AF_K 32
-template <int G>
+template <int G, bool RPOW2 = false>
 __global__ void __launch_bounds__(128) k_ink_attn_f(const gp_rec *r, const int64_t *e);
 /* GP_KQ_GROUP_MOE's KQ_MXF8 experts of a prompt's group on the tensor cores in bfloat16 (x two planes; the
  * runner's choice for Inkling: DN 0 gate and up, 1 down; the window w0, wn of the sort) */
 template <int DN>
 __global__ void __launch_bounds__(256) k_ink_qmoe_mx(const gp_rec *r, const int64_t *e, int w0, int wn);
+/* GP_KQ_GROUP_MOE's KQ_MXF8 experts without the tensor cores (Pascal: float32 tiled GEMM, ink_e4m3x4 decode) */
+template <int DN>
+__global__ void __launch_bounds__(256) k_ink_qmoe_mx_f(const gp_rec *r, const int64_t *e, int w0, int wn);

@@ -221,10 +221,16 @@ __device__ __forceinline__ void kq_bf12_bits(const uint8_t *w, int cols, int c, 
  * the gaps) in 4 instructions with no test of the zero code; E7 is
  * (E + 256) << 7 in each lane (no borrow out of a lane). The sign and the
  * mantissa: (b & 0x80) * 0xff + b = (b & 0x80) << 8 | (b & 0x7f). */
+/* The bfloat16 bits of the 2 values of b and g (bf12_pair, operands.cuh defines KQ_PASCAL_LD). */
 __device__ __forceinline__ uint32_t bf12_pair(uint32_t b, uint32_t g, uint32_t E7)
 {
     uint32_t ex7 = (E7 - (g << 7)) & 0x7f807f80u;
+#if KQ_PASCAL_LD
+    /* Pascal: avoid * 0xffu (emits XMAD on sm_61) */
+    return ((b & 0x00800080u) << 8) | (b & 0x007f007fu) | ex7;
+#else
     return ((b & 0x00800080u) * 0xffu + b) | ex7;
+#endif
 }
 
 /* The bfloat16 bits of the 16 values of half h of a group of a KQ_BF12 row
@@ -234,7 +240,12 @@ __device__ __forceinline__ uint32_t bf12_pair(uint32_t b, uint32_t g, uint32_t E
  * b ^ 0x80 | g ^ 15); a word with one takes the exact test (rare). */
 __device__ __forceinline__ void kq_bf12_dec16(uint4 L, uint4 H, int E, int h, uint32_t *p)
 {
+#if KQ_PASCAL_LD
+    uint32_t e7 = ((uint32_t)E | 256u) << 7;
+    uint32_t E7 = e7 | (e7 << 16);
+#else
     uint32_t E7 = (((uint32_t)E | 256u) << 7) * 0x00010001u;
+#endif
     uint32_t lw[4] = {L.x, L.y, L.z, L.w}, hw[4] = {H.x, H.y, H.z, H.w};
     uint32_t any = 0, g4[4];
     #pragma unroll
@@ -262,35 +273,7 @@ __device__ __forceinline__ void kq_bf12_dec16(uint4 L, uint4 H, int E, int h, ui
  * rows' 16-byte words were slower than by LDG. Here x by ld.global.ca, the rows by ld.global.cg (L2 alone: each
  * goes by once). The P6000, a token on Inkling's head of 200058 x 2304: 2.31 -> 2.05 ms. Volta and later keep
  * the plain loads (L1 by default). */
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
-#define KQ_PASCAL_LD 1
-#else
-#define KQ_PASCAL_LD 0
-#endif
-__device__ __forceinline__ float4 kq_ldx4(const float4 *p)
-{
-#if KQ_PASCAL_LD
-    return __ldca(p);
-#else
-    return *p;
-#endif
-}
-__device__ __forceinline__ uint4 kq_ldw16(const uint8_t *p)
-{
-#if KQ_PASCAL_LD
-    return __ldcg((const uint4 *)p);
-#else
-    return *(const uint4 *)p;
-#endif
-}
-__device__ __forceinline__ int kq_ldw1(const uint8_t *p)
-{
-#if KQ_PASCAL_LD
-    return __ldcg(p);
-#else
-    return *p;
-#endif
-}
+/* (kq_ldca, kq_ldcg, kq_ldx4, kq_ldw16, kq_ldw1 are defined in kernels/operands.cuh.) */
 
 /* The sums of the 16 values of a KQ_BF12 row from column c (8 words of two
  * bfloat16 values) with the rows of x of NT tokens (t of them live): the
@@ -450,10 +433,10 @@ __device__ float kq_row_part(int type, const uint8_t *w, const float *x, int col
     } else if (type == KQ_BF16) {
         const uint16_t *h = (const uint16_t *)w;
         for (int c = 8 * lane + 256 * part; c < cols; c += 256 * nparts) {
-            uint4 q = *(const uint4 *)(h + c);
+            uint4 q = kq_ldcg((const uint4 *)(h + c));
             uint32_t qq[4] = {q.x, q.y, q.z, q.w};
             const float4 *x4 = (const float4 *)(x + c);
-            float4 a = x4[0], b = x4[1];
+            float4 a = kq_ldx4(x4), b = kq_ldx4(x4 + 1);
             float xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
@@ -468,19 +451,19 @@ __device__ float kq_row_part(int type, const uint8_t *w, const float *x, int col
         /* lane l: 16 values (one load) of each part of 512; the products on x in bfloat16 values
          * (FP4-Local's a16), each 16 summed, times the 2^(s - 127) of their 32 */
         for (int c = 16 * lane + 512 * part; c < cols; c += 512 * nparts) {
-            uint4 q = *(const uint4 *)(w + c);
+            uint4 q = kq_ldcg((const uint4 *)(w + c));
             uint32_t qq[4] = {q.x, q.y, q.z, q.w};
             const float4 *x4 = (const float4 *)(x + c);
             float acc = 0.f;
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
-                float4 xv = x4[u];
+                float4 xv = kq_ldx4(x4 + u);
                 acc += kq_e4m3((uint8_t)(qq[u] & 255)) * rc_bf16r_k(xv.x) +
                        kq_e4m3((uint8_t)((qq[u] >> 8) & 255)) * rc_bf16r_k(xv.y) +
                        kq_e4m3((uint8_t)((qq[u] >> 16) & 255)) * rc_bf16r_k(xv.z) +
                        kq_e4m3((uint8_t)(qq[u] >> 24)) * rc_bf16r_k(xv.w);
             }
-            sum += acc * __int_as_float((int)w[cols + c / 32] << 23);
+            sum += acc * __int_as_float((int)kq_ldca(w + cols + c / 32) << 23);
         }
     } else if (type == KQ_NV4) {
         /* As Q8_0: lane l takes 4 values of block l / 8 of 4 blocks. */

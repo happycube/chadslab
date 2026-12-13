@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(256, 2) k_attn_fdq(const gp_rec *r, const int6
         const float *qp = aq + ((size_t)kv * G + min(4 * hg + hh, G - 1)) * HD + 8 * lane;
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            q[hh][u] = qp[u];
+            q[hh][u] = kq_ldca(qp + u);
         }
     }
     float acc[4][8];
@@ -566,7 +566,7 @@ __global__ void __launch_bounds__(256, 2) k_attn_fdg(const gp_rec *r, const int6
         const float *qp = aq + (hb * G + (size_t)(4 * hg + hh) * HD) + d0;
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            q[hh][u] = qp[u];
+            q[hh][u] = kq_ldca(qp + u);
         }
     }
     float acc[4][8];
@@ -593,13 +593,13 @@ __global__ void __launch_bounds__(256, 2) k_attn_fdg(const gp_rec *r, const int6
         for (int i = 0; i < 4; ++i) {
             int x = t + 256 * i, k = x / 64, c = x % 64;
             int j = min(jt + k, j1 - 1);
-            *(uint4 *)&kt[k][8 * c] = *(const uint4 *)(akq + (size_t)j * rs + hb + 8 * c);
+            *(uint4 *)&kt[k][8 * c] = kq_ldcg((const uint4 *)(akq + (size_t)j * rs + hb + 8 * c));
         }
         {
             int j = min(jt + t / 16, j1 - 1);
             size_t o = ((size_t)j * rs + hb) / 32 + t % 16;
-            kst[t / 16][t % 16] = aks[o];
-            vst[t / 16][t % 16] = avs[o];
+            kst[t / 16][t % 16] = kq_ldcg(aks + o);
+            vst[t / 16][t % 16] = kq_ldcg(avs + o);
         }
         __syncthreads();
         if (ko) {

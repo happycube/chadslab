@@ -237,7 +237,7 @@ __device__ __forceinline__ void attn_kv8(const attn_d &a, int key, int kv, int j
         uint32_t w[2] = {u.x, u.y};
         #pragma unroll
         for (int t = 0; t < 8; ++t) {
-            out[t] = (float)(int8_t)((w[t / 4] >> (8 * (t % 4))) & 0xff) * sc;
+            out[t] = rc_kv8_val((w[t / 4] >> (8 * (t % 4))) & 0xff) * sc;
         }
     } else if (a.i16) {
         const int16_t *q = key ? a.kq : a.vq;

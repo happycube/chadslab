@@ -224,24 +224,27 @@ class Inkling2Source:
             p, srcn, half = src
             e_p = "model.llm." + p + "mlp.experts."
             cols, rows, E = self.tensors[gname][0]
-            sel = slice(None) if half is None else slice(half, None, 2)
             from reclank.runtime import numa
+            w_all = self.st.get_rows(e_p + srcn + "_weight", 0, E, dtype=None)
+            s_all = self.st.get_rows(e_p + srcn + "_weight_scale", 0, E, dtype=None)
             if kind == "nvx":
-                ws, ss, gs = [], [], []
                 amax = self._get(p + "mlp.experts.%s_weight_amax" % srcn)
                 den = np.float32(self._get(p + "mlp.experts.%s_weight_outer_scale_denominator" % srcn)[0])
-                for e in range(E):
-                    ws.append(np.ascontiguousarray(self.st.get_rows(e_p + srcn + "_weight", e, e + 1, dtype=None)[0][sel]))
-                    ss.append(np.ascontiguousarray(self.st.get_rows(e_p + srcn + "_weight_scale", e, e + 1, dtype=None)[0][sel]))
-                    gs.append(np.float32(amax[e]) / den)
+                stride = 1 if half is None else 2
+                r0 = 0 if half is None else half
+                ws = [w_all[e, r0:] for e in range(E)]
+                ss = [s_all[e, r0:] for e in range(E)]
+                gs = (amax[:E].astype(np.float32) / den)
                 out = numa.empty_on(E * rows * cops.kq_nvx_row_bytes(cols), np.uint8, 0)
-                cops.kq_nvx_pack(ws, ss, gs, rows, cols, out)
+                cops.kq_nvx_pack(ws, ss, gs, rows, cols, out, row_stride=stride)
                 return out
-            out = numa.empty_on((E, rows, mxf8_row_bytes(cols)), np.uint8, 0)
-            for e in range(E):
-                c = self.st.get_rows(e_p + srcn + "_weight", e, e + 1, dtype=None)[0][sel]
-                s = self.st.get_rows(e_p + srcn + "_weight_scale", e, e + 1, dtype=None)[0][sel]
-                out[e] = mxf8_pack(c, s)
+            sel = slice(None) if half is None else slice(half, None, 2)
+            rb = mxf8_row_bytes(cols)
+            out = numa.empty_on((E, rows, rb), np.uint8, 0)
+            out[:, :, :cols] = w_all[:, sel, :]
+            out[:, :, cols:cols + cols // 32] = s_all[:, sel, :]
+            if rb > cols + cols // 32:
+                out[:, :, cols + cols // 32:] = 0
             return out.reshape(-1)
         raise KeyError(gname)
 

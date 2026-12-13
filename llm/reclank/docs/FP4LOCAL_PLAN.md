@@ -363,3 +363,37 @@ RECLANK_GPU_HOT_INS 4 or 2 (fewer copies) gave nothing.
   or the A16 FMA form is memory-bound enough that one copy split by expert does as well: P6/P9.
 - MTP on this machine: each verify token adds about 10 cold experts a layer on the CPU; the
   earlier NVFP4 path gained from 1-3 drafts (44.6 -> 58.7 tok/s), qfe 41.7 -> 59.5.
+
+## 9. Single-socket AVX-512 (no VNNI) + Pascal (Quadro P6000)
+
+Tested on a 1-socket Xeon W-2133 (6c/12t, AVX-512F/BW/VL without VNNI, 52.8 GB/s STREAM read,
+91 GiB RAM) + Quadro P6000 (Pascal `sm_61`, 24 GB GDDR5X, DP4A, no Tensor Cores):
+
+- **Fixes enabling 1-socket + Pascal execution:**
+  - `gpu35.py`: fixed `dense()` passing an already-GGUF tensor name (`hc_attn_down.weight`) into
+    `model.gname()` when `F20_DENSE` is off; enabled zero-copy 1-part `ExpertParts`
+    (`allow_single=True` in `moe_parts.py`) for `cfg.b12x` on 1-socket hosts (2-socket unchanged).
+  - `attn/decode.cuh`: fixed `attn_kv8` (used by `k_attn_part` on Pascal when `qsa_tc_on() == 0`)
+    to call `rc_kv8_val(...)` instead of `(float)(int8_t)` so FP4-Local's E4M3 KV cache decodes
+    correctly during `t <= 16` groups and decode steps.
+- **CPU (`avx512`, no VNNI):**
+  - `kernels/kq/nvx.c`: enabled `kq_e4m3x16`, `kq_nvx_rows_f`, `kq_nvx_rows_a4`, and `kq_nvx_rows*`
+    under `__AVX512F__ && __AVX512BW__` with an exact 4-step `_mm512_maddubs_epi16` +
+    `_mm512_madd_epi16` fallback (`kq_nvx_dp4x4`) when `__AVX512VNNI__` is absent (VNNI path
+    untouched; `0.0` max diff vs `scalar`).
+  - `kq_nvx_rows_f`: eliminated `sh[4]`/`w[4]` ZMM stack spills (2.1 KB stack frame -> register-only)
+    and specialized `n == 1` (`kq_nvx_rows_f1`) with software prefetch; 92 MB DRAM throughput rose
+    from 30.7 -> 49.2 GB/s (`t=1`, 93% of STREAM) and 22.0 -> 29.8 GB/s (`t=4`), bit-identical
+    (`0.0` diff vs `scalar`) and beneficial on VNNI hosts as well.
+  - `fp4local_st.py` / `convert.c`: batched OpenMP `rc_csf_decode_batch`, cached `input_scales(layer)`,
+    and dropped already-packed safetensors pages via `madvise` + `posix_fadvise(DONTNEED)`.
+- **Pascal GPU (`sm_61`, guarded by `KQ_PASCAL_LD` / `!g->tc`):**
+  - `qmoe_dp4a.cuh` / `qmoe_dp4a.cu` / `runner.cu`: added `A4 = 1` support to `kt_tile_dp4a_nu` /
+    `k_qmoe_{gu,dn}_dp4a<KT_NVX, 0, 1>` for FP4-Local A4 prefill on Pascal (`n=80` GPU vs CPU
+    logits `cos=0.99984`, 100% top-1 match).
+  - Pascal cache-hint loads (`kq_ldcg` / `kq_ldca` / `kq_ldx4`) in `deltanet.cu` (`k_kqh_nvx_ct`),
+    `mxf8.cuh`/`mxf8.cu`, `nv4.cu` (`k_nv4_gemv`, `k_nv4_gemv2`), and `kquants.cuh` (`KQ_BF16`, `KQ_MXF8`).
+- **Results (full 48-layer Qwen3.8-Flash-Next-FP4-Local, 5,172 hot experts = 107.8/layer):**
+  - 4-layer smoke (`63 hot/layer`): prefill-256 `254.6 -> 1147–1746 tok/s`, decode `30.8 -> 100.4 tok/s` (3.26x).
+  - Full 48-layer: warm prefill-512 `189.5 tok/s` (`2.70 s`), plain decode `13.07 tok/s` (`76.5 ms/tok`),
+    coherent English output, MTP `K=1` and `K=3` both `48/48` exact token match.

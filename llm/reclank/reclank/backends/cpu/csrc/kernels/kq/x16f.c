@@ -335,6 +335,16 @@ static void kq_linear_body(const uint8_t *w, int type, int rows, int cols, const
         #pragma omp barrier
         return;
     }
+#elif defined(KQ2_ROWS4)
+    if (rows % 4 == 0 && cols % 256 == 0 && cols <= 256 * KQ2_R4_NB &&
+        (type == KQ_Q4_K || type == KQ_Q5_K || type == KQ_Q6_K) && kq2_rows4_on()) {
+        #pragma omp for schedule(static)
+        for (int r4 = 0; r4 < rows / 4; ++r4) {
+            kq_rows4(w + (size_t)4 * r4 * rb, rb, type, cols, xq, xs, xm, NULL, t,
+                     out + 4 * r4, (size_t)rows);
+        }
+        return;
+    }
 #endif
     if (rows < 64 && t > 1) {
         /* few rows (the small float32 matrices): tasks of a row and 16

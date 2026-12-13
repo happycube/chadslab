@@ -292,11 +292,12 @@ __global__ void __launch_bounds__(32 * KQ_RPB, BF12_R_MINB) k_kq_linear_bf12_rn(
                                                                            int n)
 {
     PDL_START();
+    constexpr int RW = NT == 1 ? BF12_RW1 : BF12_RW;
     int b = blockIdx.x;
     const gp_rec *r = r0;
     int rw = 0;
     for (int k = 0; k < n; ++k) {
-        const int rows = (int)di(r0 + k, e, 6), cols = (int)di(r0 + k, e, 7), rpb = bf12_rn_rpb(rows, cols);
+        const int rows = (int)di(r0 + k, e, 6), cols = (int)di(r0 + k, e, 7), rpb = bf12_rn_rpb(rows, cols, NT);
         const int nb = (rows + rpb - 1) / rpb;
         if (b < nb) {
             r = r0 + k;
@@ -306,7 +307,7 @@ __global__ void __launch_bounds__(32 * KQ_RPB, BF12_R_MINB) k_kq_linear_bf12_rn(
         b -= nb;
     }
     if (rw) {
-        kq_bf12_rblock<NT, BF12_RW>(r, e, b);
+        kq_bf12_rblock<NT, RW>(r, e, b);
     } else {
         kq_bf12_block<NT>(r, e, b);
     }
@@ -321,9 +322,11 @@ template __global__ void k_kq_linear_bf12_n<1>(gp_rec const*, long const*, int);
 template __global__ void k_kq_linear_bf12_n<2>(gp_rec const*, long const*, int);
 template __global__ void k_kq_linear_bf12_n<4>(gp_rec const*, long const*, int);
 template __global__ void k_kq_linear_bf12_n<8>(gp_rec const*, long const*, int);
+template __global__ void k_kq_linear_bf12_r<1, 2>(gp_rec const*, long const*);
 template __global__ void k_kq_linear_bf12_r<2, 4>(gp_rec const*, long const*);
 template __global__ void k_kq_linear_bf12_r<4, 4>(gp_rec const*, long const*);
 template __global__ void k_kq_linear_bf12_r<8, 4>(gp_rec const*, long const*);
+template __global__ void k_kq_linear_bf12_rn<1>(gp_rec const*, long const*, int);
 template __global__ void k_kq_linear_bf12_rn<2>(gp_rec const*, long const*, int);
 template __global__ void k_kq_linear_bf12_rn<4>(gp_rec const*, long const*, int);
 template __global__ void k_kq_linear_bf12_rn<8>(gp_rec const*, long const*, int);

@@ -267,7 +267,7 @@ class ExpertParts:
                         d += [0, m.type, e3_bytes(int(m.type) - 70, m.cols, 0), 0]
                         continue
                     full = on_node(i, j, nd) if on_node is not None else None
-                    if full is None and home_node(m.data) == nd:
+                    if full is None and (self.nparts == 1 or home_node(m.data) == nd):
                         full = m.data
                     if full is not None:
                         d += [full.ctypes.data, m.type, full.nbytes // E, r0]
@@ -312,10 +312,12 @@ class ExpertParts:
         return self
 
     @classmethod
-    def make(cls, mats, E, hidden, inner, on_node=None):
+    def make(cls, mats, E, hidden, inner, on_node=None, allow_single=False):
         """ExpertParts when RECLANK_GPU_PARTS=1 and the machine has two or
-        more NUMA nodes, else None."""
-        if not wanted() or not numa.enabled() or len(nodes()) < 2:
+        more NUMA nodes (or allow_single on a 1-node machine, e.g. FP4-Local), else None."""
+        if not allow_single and (not wanted() or not numa.enabled() or len(nodes()) < 2):
+            return None
+        if len(nodes()) < 2 and not allow_single:
             return None
         return cls(mats, E, hidden, inner, part_cpus(), on_node=on_node)
 
@@ -337,7 +339,8 @@ class ExpertParts:
             need = _scratch_bytes(t, k, E, hidden, inner, ni, nd)
             a = bufs.get(key)
             if a is None or a.nbytes < need:
-                a = bufs[key] = numa.empty_on(need, np.uint8, self.nodes[p], strict=True)
+                a = bufs[key] = (numa.empty_on(need, np.uint8, self.nodes[p], strict=True)
+                                 if numa.enabled() else np.empty(need, np.uint8))
             scr.append(a)
         q = P.Program()
         q.emit(P.RUN_PARTS, self.nparts, self.team, self.cpus_arr)

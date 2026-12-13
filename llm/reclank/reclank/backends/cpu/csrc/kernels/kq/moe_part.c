@@ -1014,8 +1014,8 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             }
         }
     } else {
-        const int am = kq_spec_assign_mode();
-        const int inv_assign = bf_gu && t <= 4 && (am == 2 || (am < 0 && (flags & 16384)));
+        const int amode = kq_spec_assign_mode();
+        const int inv_assign = bf_gu && t <= 4 && (amode == 2 || (amode < 0 && (flags & 16384)));
         for (int ui = 0; ui < nu; ++ui) {
             int e = used[ui], s0 = start[e], n = start[e + 1] - s0;
             int64_t qa, qb;
@@ -1231,8 +1231,8 @@ static void kq_moe_part_body(const float *hf, const int32_t *ids, const float *v
             }
         }
     } else {
-        const int am = kq_spec_assign_mode();
-        const int inv_assign = bf_dn && t <= 4 && (am == 2 || (am < 0 && (flags & 16384)));
+        const int amode = kq_spec_assign_mode();
+        const int inv_assign = bf_dn && t <= 4 && (amode == 2 || (amode < 0 && (flags & 16384)));
         for (int ui = 0; ui < nu; ++ui) {
             int e = used[ui], s0 = start[e], n = start[e + 1] - s0;
             int64_t qa, qb;

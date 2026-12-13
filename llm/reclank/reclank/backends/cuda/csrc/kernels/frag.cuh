@@ -70,7 +70,12 @@ __device__ __forceinline__ uint32_t kt_e2m1x4(uint32_t q)
     const uint32_t sel = __byte_perm(t, 0u, 0x4420u);
     const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
     const uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    const uint32_t s = (q >> 3) & 0x01010101u;
+    const uint32_t m = (s << 8) - s;
+#else
     const uint32_t m = ((q >> 3) & 0x01010101u) * 0xffu;
+#endif
     return (pos & ~m) | (neg & m);
 }
 

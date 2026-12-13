@@ -274,9 +274,57 @@ class FP4LSource(NVFP4Source):
     def input_scales(self, layer):
         """{gate, up, down: float32 [E]}: the input_scale of each expert's matrices (the
         global scales of the A4 activations of prompt rows)."""
+        key = ("_isc", layer)
+        v = self._cache.get(key)
+        if v is not None:
+            return v
         m = MAIN + "layers.%d.mlp." % layer
-        return {x: np.array([float(np.asarray(self._get(m + "experts.%d.%s_proj.input_scale" % (e, x))).reshape(-1)[0])
-                             for e in range(self.E)], np.float32) for x in ("gate", "up", "down")}
+        v = self._cache[key] = {
+            x: np.array([float(np.asarray(self._get(m + "experts.%d.%s_proj.input_scale" % (e, x))).reshape(-1)[0])
+                         for e in range(self.E)], np.float32) for x in ("gate", "up", "down")}
+        return v
+
+    def _release_pages(self, names):
+        """Drop clean mmap + page-cache pages of already-packed shard tensors so loading 70 GB of
+        packed experts does not push anonymous pages into swap on 96 GB hosts."""
+        import mmap
+        by_file = {}
+        for n in names:
+            f = self.where.get(n)
+            if f is not None and f in self._files:
+                st = self._files[f]
+                a, b = st.header[n]["data_offsets"]
+                by_file.setdefault(f, []).append((st._base + a, st._base + b))
+        pg = mmap.PAGESIZE
+        fadvise = getattr(os, "posix_fadvise", None)
+        fadv_dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+
+        def _drop(st, lo, hi):
+            al = (lo + pg - 1) & ~(pg - 1)
+            bh = hi & ~(pg - 1)
+            if bh <= al:
+                return
+            try:
+                st._mm.madvise(mmap.MADV_DONTNEED, al, bh - al)
+            except (AttributeError, OSError, ValueError):
+                pass
+            if fadvise is not None and fadv_dontneed is not None:
+                try:
+                    fadvise(st._fh.fileno(), al, bh - al, fadv_dontneed)
+                except (AttributeError, OSError, ValueError):
+                    pass
+
+        for f, spans in by_file.items():
+            st = self._files[f]
+            spans.sort()
+            lo, hi = spans[0]
+            for a, b in spans[1:]:
+                if a <= hi + pg:
+                    hi = max(hi, b)
+                else:
+                    _drop(st, lo, hi)
+                    lo, hi = a, b
+            _drop(st, lo, hi)
 
     def pack_experts(self, gname, out=None):
         """The KQ_NVX stack of a matrix of routed experts (E x rows groups of 16 rows) in out
@@ -285,25 +333,35 @@ class FP4LSource(NVFP4Source):
         kind, (m, x) = self._map[gname]
         rows, half = self._shape(m + "experts.0.%s_proj.weight" % x)
         cols = 2 * half
-        ws, ss, gs = [], [], []
-        agg = dict(bad_base=0, bad_exc=0, inside=0, max_base=0, zeros=0, subnormal=0)
-        for e in range(self.E):
-            p = m + "experts.%d.%s_proj." % (e, x)
-            ws.append(self._get(p + "weight", dtype=None))
-            if kind == "csfexps":
-                s, st = self.csf_scales(m, x, e)
-                for k, v in st.items():
-                    agg[k] = max(agg[k], v) if k == "max_base" else agg[k] + v
-            else:
-                s = self._get(p + "weight_scale", dtype=None)
-            ss.append(s)
-            gs.append(float(np.asarray(self._get(p + "weight_scale_2")).reshape(-1)[0]))
+        ws, gs = [], []
+        rel_names = []
+        if kind == "csfexps":
+            fixed_l, exc_l = [], []
+            for e in range(self.E):
+                p = m + "experts.%d.%s_proj" % (e, x)
+                ws.append(self._get(p + ".weight", dtype=None))
+                fixed_l.append(self._get(p + FIX, dtype=None))
+                exc_l.append(self._get(p + EXC, dtype=None))
+                gs.append(float(np.asarray(self._get(p + ".weight_scale_2")).reshape(-1)[0]))
+                rel_names += [p + ".weight", p + FIX, p + EXC]
+            s_buf, agg = cops.csf_decode_batch(fixed_l, exc_l, rows, cols // 16)
+            ss = [s_buf[e] for e in range(self.E)]
+        else:
+            agg = dict(bad_base=0, bad_exc=0, inside=0, max_base=0, zeros=0, subnormal=0)
+            ss = []
+            for e in range(self.E):
+                p = m + "experts.%d.%s_proj." % (e, x)
+                ws.append(self._get(p + "weight", dtype=None))
+                ss.append(self._get(p + "weight_scale", dtype=None))
+                gs.append(float(np.asarray(self._get(p + "weight_scale_2")).reshape(-1)[0]))
+                rel_names += [p + "weight", p + "weight_scale"]
         if agg["bad_base"] or agg["bad_exc"]:
             raise ValueError("%s: CSF scales out of the format: %s" % (gname, agg))
         if out is None:
             from reclank.runtime import numa
             out = numa.empty_huge(self.E * rows * cops.kq_nvx_row_bytes(cols))
         cops.kq_nvx_pack(ws, ss, gs, rows, cols, out)
+        self._release_pages(rel_names)
         if kind == "csfexps":
             # the A4 global scale of the inputs (the plan's 2.2) in bytes 4-7 of each group's head
             # (zeros before): gate and up the layer's gs1 = min over experts of 1 / max(input_scale

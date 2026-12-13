@@ -208,3 +208,29 @@ tiktoken (tiktoken is necessary for the check only).
   The golden runs of Qwen3.8-Flash-Next must be made again: the float32 keys
   and the count of layers change its bits. Open also: a KL check of the image
   rows against the reference.
+
+## Single-socket AVX-512 (no VNNI) + Pascal (Quadro P6000)
+
+Tested on `Qwen4-35B-A3B-UD-Q6_K_XL` (40 layers of `Q6_K` routed experts, `Q8_0` dense and MTP
+layer, 175/256 hot experts per layer on GPU, 5.85 s load) on Xeon W-2133 (6c/12t, AVX-512BW
+without VNNI, 52.8 GB/s STREAM) + Quadro P6000 (`sm_61`, 24 GB):
+
+- **CPU (`dot2/avx512.c`, `tiles.c`, `x16f.c`, `moe_part.c`):**
+  - Added single-pass 4-rows-at-a-time AVX-512BW `kq2_rows4_q6k` (with `n == 1` fast path
+    `kq2_rows4_q6k_1`, no 16 KB stack array/probe, software prefetch) and wired `KQ2_ROWS4` in
+    `x16f.c`; 55 MB `Q6_K` DRAM bandwidth rose from 29.6 -> 40.9 GB/s (`t=1`), 17.1 -> 38.2 GB/s
+    (`t=3`), 13.2 -> 32.4 GB/s (`t=4`), `rel_rms <= 3e-6` vs `kq2_q6k`. `k_await` on a decode step
+    dropped 2.22x (40.1 -> 18.1 ms over 5 steps; median 117.8 -> 6.2 us). Zero change to VNNI.
+  - Fixed `am` variable shadowing in `moe_part.c` (`am` -> `amode`) that broke compilation on
+    `KQ_DN_UNIT` (`kq_rows_n2`).
+- **Pascal GPU (`sm_61`, guarded by `KQ_PASCAL_LD` / `!g->tc`):**
+  - Dedicated 2-blocks/SM `kt_tile_dp4a_q8r_nu` (`K_STEP=64`, 16.9 KB smem, no `bs -> dw` copy)
+    for `k_kq_dp4a<KT_Q8R, 0>` in `qmoe_dp4a.cuh`/`qmoe_dp4a.cu`: `k_kq_dp4a<0, 0>` on 512-token
+    prefill dropped 1.50x (405.5 -> 270.3 ms).
+  - Pascal cache-hint loads (`kq_ldcg`/`kq_ldca`/`kq_ldx4`) in `i8x.cu` (`kq_rows_q8r_fast`),
+    `hyperconn.cu` (`k_hc_pre_{down,up}_q8_t`), and `deltanet.cu` (`kqh_q6k_row1_i8_half`,
+    `kqh_q8r_row_i8_nt`; `kqh_q6k_row2_i8` kept plain loads to stay within its 32-reg bound).
+- **Results (`Qwen4-35B-A3B-UD-Q6_K_XL`, baseline -> tuned):**
+  - Warm prefill 512 / 2000: `402.4 -> 497.3 tok/s` (+23.6%) / `583.5 -> 661.2 tok/s` (+13.3%).
+  - Plain decode (`tg64`): `40.12 -> 45.55 tok/s` (median `24.93 -> 21.95 ms`, +13.5%).
+  - MTP `K=1 / K=2 / K=3`: `52.83 -> 55.38` / `52.37 -> 54.43` / `41.78 -> 46.61 tok/s` (+11.6% at K=3).

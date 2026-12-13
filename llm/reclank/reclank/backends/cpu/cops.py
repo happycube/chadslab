@@ -194,8 +194,16 @@ try:
         _lib.rc_kq_nv4_pack.restype = None
         _lib.rc_kq_nvx_pack.argtypes = [_void_p, _void_p, _void_p, _int, _int, _int, _void_p]
         _lib.rc_kq_nvx_pack.restype = None
+        _lib.rc_kq_nvx_pack_strided.argtypes = [_void_p, _void_p, _void_p, _int, _int, _int, _int, _void_p]
+        _lib.rc_kq_nvx_pack_strided.restype = None
+        _lib.rc_gather_bytes.argtypes = [_void_p, _void_p, _int, ctypes.c_size_t, _void_p]
+        _lib.rc_gather_bytes.restype = None
+        _lib.rc_q40_check_scales.argtypes = [_void_p, _void_p, _void_p, _int, ctypes.c_int64]
+        _lib.rc_q40_check_scales.restype = _int
         _lib.rc_csf_decode.argtypes = [_void_p, _int, _int, _void_p, ctypes.c_int64, _void_p, _void_p]
         _lib.rc_csf_decode.restype = None
+        _lib.rc_csf_decode_batch.argtypes = [_void_p, _void_p, _void_p, _int, _int, _int, _void_p, _void_p]
+        _lib.rc_csf_decode_batch.restype = None
         _lib.rc_kq_nvx_linear_f.argtypes = [_void_p, _int, _int, _void_p, _int, _void_p, _int]
         _lib.rc_kq_nvx_linear_f.restype = None
         _lib.rc_set_kv_e4m3.argtypes = [_int]
@@ -1075,16 +1083,66 @@ def kq_nvx_row_bytes(cols):
     return cols // 32 * 18 + 1
 
 
-def kq_nvx_pack(ws, ss, gs, rows, cols, out):
+def kq_nvx_pack(ws, ss, gs, rows, cols, out, row_stride=1):
     """As kq_nv4_pack, to KQ_NVX groups of 16 rows (out: n x rows x
-    kq_nvx_row_bytes(cols) bytes)."""
-    assert rows % 16 == 0 and cols % 32 == 0
+    kq_nvx_row_bytes(cols) bytes). row_stride: rows between consecutive output
+    rows in each w/s (1 contiguous, 2 interleaved)."""
+    assert rows % 16 == 0 and cols % 32 == 0 and row_stride >= 1
     n = len(ws)
     wp = np.array([w.ctypes.data for w in ws], dtype=np.int64)
     sp = np.array([x.ctypes.data for x in ss], dtype=np.int64)
     g = np.ascontiguousarray(gs, dtype=np.float32)
     assert out.nbytes >= n * rows * kq_nvx_row_bytes(cols)
-    _lib.rc_kq_nvx_pack(wp.ctypes.data, sp.ctypes.data, g.ctypes.data, n, rows, cols, out.ctypes.data)
+    if row_stride == 1:
+        _lib.rc_kq_nvx_pack(wp.ctypes.data, sp.ctypes.data, g.ctypes.data, n, rows, cols, out.ctypes.data)
+    else:
+        _lib.rc_kq_nvx_pack_strided(wp.ctypes.data, sp.ctypes.data, g.ctypes.data, n, rows, cols, int(row_stride),
+                                    out.ctypes.data)
+
+
+def gather_bytes(src, idx):
+    """Gather src[idx] along axis 0 into a contiguous array using OpenMP memcpy."""
+    idx_a = np.ascontiguousarray(idx, dtype=np.int32)
+    src_c = np.ascontiguousarray(src)
+    n = int(idx_a.size)
+    out = np.empty((n,) + src_c.shape[1:], dtype=src_c.dtype)
+    if n > 0 and out.nbytes > 0:
+        item_b = src_c.nbytes // src_c.shape[0]
+        _lib.rc_gather_bytes(src_c.ctypes.data, idx_a.ctypes.data, n, item_b, out.ctypes.data)
+    return out
+
+
+def q40_check_scales(q_store, scales, idx=None):
+    """Return True if every Q4_0 block's float16 scale in q_store equals scales (or scales[idx])."""
+    qs = np.ascontiguousarray(q_store)
+    sc = np.ascontiguousarray(scales, dtype=np.float32)
+    if idx is None:
+        n = 1
+        bpe = qs.nbytes // 18
+        idx_p = 0
+    else:
+        idx_a = np.ascontiguousarray(idx, dtype=np.int32)
+        n = int(idx_a.size)
+        if n == 0:
+            return True
+        bpe = (qs.nbytes // 18) // n
+        idx_p = idx_a.ctypes.data
+    return bool(_lib.rc_q40_check_scales(qs.ctypes.data, sc.ctypes.data, idx_p, n, bpe))
+
+
+def csf_decode_batch(fixed_list, exc_list, rows, c, out=None):
+    """OpenMP-batched csf_decode for n matrices into out (uint8 [n, rows, c])."""
+    n = len(fixed_list)
+    assert rows % 16 == 0 and c % 2 == 0 and len(exc_list) == n
+    fp = np.array([np.ascontiguousarray(f, dtype=np.uint8).ctypes.data for f in fixed_list], dtype=np.int64)
+    excs = [np.ascontiguousarray(e, dtype=np.uint32).reshape(-1) for e in exc_list]
+    ep = np.array([e.ctypes.data for e in excs], dtype=np.int64)
+    en = np.array([e.size for e in excs], dtype=np.int64)
+    if out is None:
+        out = np.empty((n, rows, c), dtype=np.uint8)
+    st = np.zeros(6, dtype=np.int64)
+    _lib.rc_csf_decode_batch(fp.ctypes.data, ep.ctypes.data, en.ctypes.data, n, rows, c, out.ctypes.data, st.ctypes.data)
+    return out, dict(zip(("bad_base", "bad_exc", "inside", "max_base", "zeros", "subnormal"), map(int, st)))
 
 
 def csf_decode(fixed, exceptions, rows, c, out=None):

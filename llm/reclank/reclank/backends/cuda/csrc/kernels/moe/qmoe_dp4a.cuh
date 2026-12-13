@@ -24,6 +24,11 @@
 #define KD_AW(X2) (KT_K * (1 + (X2)) + 16)
 #define KD_SMEM(X2) (KD_BM * KD_AW(X2) + KT_BN * KT_RB + KD_BM * 8 * 4 + KT_BN * KD_WS * 4 + \
                      3 * KT_BN * 4)
+/* Fast Q8_R tile (k_kq_dp4a<KT_Q8R, 0>): K_STEP=64 (2 blocks of 32), no bs->dw decode buffer,
+ * 16.9 KB shared memory so 2 blocks fit per SM on Pascal (48 KB/SM). */
+#define KD_Q8R_K 64
+#define KD_Q8R_STRIDE 80
+#define KD_Q8R_SMEM (KD_BM * KD_Q8R_STRIDE + KT_BN * KD_Q8R_STRIDE + KT_BN * 2 * 4 + KD_BM * 2 * 4)
 
 /* The format of the tiles of dp4a for a type: kt_format, and Q5_K. */
 __host__ __device__ __forceinline__ int kd_format(int type)
@@ -136,7 +141,7 @@ __device__ __forceinline__ void kd_scale(const uint8_t *bsb, int n, int bk, int 
  * and each sum's float step taken at once (the same fmaf of each acc in the same order): the bits of the 64-row
  * tile. The P6000, Inkling's gate and up on synthetic experts (~/scratch/pascal/ink/kd/bench.cu): 1.37x at 64% of
  * the rows, 1.15x full. */
-template <int F, int X2, int NU>
+template <int F, int X2, int NU, int A4 = 0>
 __device__ void kt_tile_dp4a_nu(const uint8_t *w, size_t rb, int rows, int n0, int cols,
                              const int8_t *xq, const float *xs, const float *xsum, const int *xmap,
                              int mcount, float *out, size_t ostride, uint8_t *sm,
@@ -231,17 +236,18 @@ __device__ void kt_tile_dp4a_nu(const uint8_t *w, size_t rb, int rows, int n0, i
             }
             __syncthreads();
             const int kk = bk * 32;
-            float s[NU];
-            #pragma unroll
-            for (int u = 0; u < NU; ++u) {
-                s[u] = ss[tg + 16 * u][bk];
-            }
             /* the parts with a scale of their own: the block, or its two
              * halves (SPLIT); for each, the sums of the planes of x (the int16
-             * form: 128 times those of hi, then lo) */
+             * form: 128 times those of hi, then lo); with A4 each half has its
+             * own activation scale in ss[m][bk] (hp 0) and ss[m][4 + bk] (hp 1) */
             constexpr int NH = SPLIT ? 2 : 1;
             #pragma unroll
             for (int hp = 0; hp < NH; ++hp) {
+                float s[NU];
+                #pragma unroll
+                for (int u = 0; u < NU; ++u) {
+                    s[u] = ss[tg + 16 * u][(A4 && hp) ? (4 + bk) : bk];
+                }
                 int isum[NU][8];
                 if (X2 && SPLIT) {
                     /* both planes from one load of each row's words: 128 (sum of hi) + (sum of lo), lo's dp4a
@@ -355,7 +361,7 @@ __device__ void kt_tile_dp4a_nu(const uint8_t *w, size_t rb, int rows, int n0, i
 /* A tile: out[m * ostride + n] for m < mcount (rows of x: xmap[m], or m)
  * and n0 <= n < n0 + 128 (n < rows) of w (rb bytes each), as kt_tile; by the slices of 16 rows the tile has
  * (kt_tile_dp4a_nu). */
-template <int F, int X2 = 0>
+template <int F, int X2 = 0, int A4 = 0>
 __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int cols,
                              const int8_t *xq, const float *xs, const float *xsum, const int *xmap,
                              int mcount, float *out, size_t ostride, uint8_t *sm,
@@ -363,13 +369,13 @@ __device__ void kt_tile_dp4a(const uint8_t *w, size_t rb, int rows, int n0, int 
 {
     const int nu = (mcount + 15) / 16;
     if (nu >= 4) {
-        kt_tile_dp4a_nu<F, X2, 4>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
+        kt_tile_dp4a_nu<F, X2, 4, A4>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
     } else if (nu == 3) {
-        kt_tile_dp4a_nu<F, X2, 3>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
+        kt_tile_dp4a_nu<F, X2, 3, A4>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
     } else if (nu == 2) {
-        kt_tile_dp4a_nu<F, X2, 2>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
+        kt_tile_dp4a_nu<F, X2, 2, A4>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
     } else {
-        kt_tile_dp4a_nu<F, X2, 1>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
+        kt_tile_dp4a_nu<F, X2, 1, A4>(w, rb, rows, n0, cols, xq, xs, xsum, xmap, mcount, out, ostride, sm, xl);
     }
 }
 template <int F, int X2>
@@ -377,12 +383,12 @@ __global__ void __launch_bounds__(256, 2) k_kq_dp4a(const gp_rec *r, const int64
                                                     const int8_t *xq, const float *xs,
                                                     const float *xsum, int unused,
                                                     const int8_t *xl);
-template <int KFG, int X2>
+template <int KFG, int X2, int A4 = 0>
 __global__ void __launch_bounds__(256, 2) k_qmoe_gu_dp4a(const gp_rec *r, const int64_t *e,
                                                          const int8_t *xq, const float *xs,
                                                          const float *xsum, int shared,
                                                          const int8_t *xl);
-template <int KFD, int X2>
+template <int KFD, int X2, int A4 = 0>
 __global__ void __launch_bounds__(256, 2) k_qmoe_dn_dp4a(const gp_rec *r, const int64_t *e,
                                                          const int8_t *xq, const float *xs,
                                                          const float *xsum, int shared,

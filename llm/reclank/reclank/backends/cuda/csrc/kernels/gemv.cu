@@ -51,6 +51,53 @@ __global__ void k_int4_multi4(const gp_rec *r, const int64_t *e, int xk, int ck,
     }
 }
 
+__global__ void __launch_bounds__(32 * ROWS_PER_BLOCK, 4) k_int4_multi4_r2(const gp_rec *r, const int64_t *e,
+                                                                           int xk, int ck, int m0)
+{
+    int row0 = 2 * (blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / 32);
+    const int cols = DI(ck);
+    const size_t rb = (size_t)(cols / 32) * 18;
+    const float *x = DP(const float, xk);
+    int m = 0, rows = 0;
+    for (; m < 4; ++m) {
+        rows = DP(const uint8_t, m0 + 4 * m) ? DI(m0 + 3 + 4 * m) : 0;
+        if (row0 < rows) {
+            break;
+        }
+        row0 -= rows;
+    }
+    if (m == 4) {
+        return;
+    }
+    PDL_START();
+    if (row0 + 1 < rows) {
+        const uint8_t *base = DP(const uint8_t, m0 + 4 * m);
+        const uint8_t *wr[2] = {base + (size_t)row0 * rb, base + (size_t)(row0 + 1) * rb};
+        float v[2];
+        int4_rows_p<false, 2, false>(wr, x, cols, v);
+        if (threadIdx.x % 32 == 0) {
+            float *o = DP(float, m0 + 2 + 4 * m);
+            o[row0] = v[0];
+            o[row0 + 1] = v[1];
+        }
+        return;
+    }
+    /* boundary row: finish row0 of matrix m, then check if a next matrix has row 0 */
+    float v0 = int4_row<false, false>(DP(const uint8_t, m0 + 4 * m) + (size_t)row0 * rb, x, cols);
+    if (threadIdx.x % 32 == 0) {
+        DP(float, m0 + 2 + 4 * m)[row0] = v0;
+    }
+    for (++m; m < 4; ++m) {
+        if (DP(const uint8_t, m0 + 4 * m) && DI(m0 + 3 + 4 * m) > 0) {
+            float v1 = int4_row<false, false>(DP(const uint8_t, m0 + 4 * m), x, cols);
+            if (threadIdx.x % 32 == 0) {
+                DP(float, m0 + 2 + 4 * m)[0] = v1;
+            }
+            break;
+        }
+    }
+}
+
 /* k_int4_linear with int4_row_s, or with Q4S two rows a warp (int4_rows_sq) (operands as there) */
 template <bool Q4S>
 __global__ void __launch_bounds__(256) k_int4_linear_s(const gp_rec *r, const int64_t *e, int xk, int wk, int ok,

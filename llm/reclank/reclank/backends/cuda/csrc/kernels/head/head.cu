@@ -48,7 +48,7 @@ __global__ void k_q6k_head(const uint8_t *w, const float *x, float *out, int row
                 float acc = 0.f;
                 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
-                    acc += wv[u] * xk[idx[u]];
+                    acc += wv[u] * kq_ldca(xk + idx[u]);
                 }
                 sum[k] += acc;
             }
@@ -99,7 +99,11 @@ __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK) k_q6k_head_s(const uint8_
     for (int p = 0; p < PER; ++p) {
         int i = l + 32 * p;
         if (i < nv) {
+#if KQ_PASCAL_LD
+            ((uint4 *)buf)[i] = kq_ldcg(src + i);
+#else
             ((uint4 *)buf)[i] = __ldg(src + i);
+#endif
         }
     }
     const uint8_t *wr = buf + off;
@@ -135,7 +139,7 @@ __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK) k_q6k_head_s(const uint8_
                 float acc = 0.f;
                 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
-                    acc += wv[u] * xk[idx[u]];
+                    acc += wv[u] * kq_ldca(xk + idx[u]);
                 }
                 sum[k] += acc;
             }
@@ -357,7 +361,11 @@ __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK) k_q6k_head_m(const uint8_
     for (int p = 0; p < PER; ++p) {
         int i = l + 32 * p;
         if (i < nv) {
+#if KQ_PASCAL_LD
+            ((uint4 *)buf)[i] = kq_ldcg(src + i);
+#else
             ((uint4 *)buf)[i] = __ldg(src + i);
+#endif
         }
     }
     const uint8_t *wr = buf + off;

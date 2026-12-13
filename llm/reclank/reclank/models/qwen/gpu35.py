@@ -598,7 +598,8 @@ class QwenGPU(WarmPool, ProgramLRU):
             # node (keep_exl3, --copies both), or with full dual-node copies: each
             # part reads its rows in the copy of its node, no copy of them
             whole = (kept and self._kept_whole()) or self._has_whole_numa()
-            if moe_parts.wanted() and not self.resident and not getattr(self, "zc_dev", None) and (whole or not kept):
+            need_parts = bool(getattr(cfg, "b12x", False))
+            if (moe_parts.wanted() or need_parts) and not self.resident and not getattr(self, "zc_dev", None) and (whole or not kept):
                 layers = [i for i in range(self.L + 1)
                           if "blk.%d.ffn_gate_exps.weight" % i in model.g.tensors]
                 names = ("gate_proj", "up_proj", "down_proj")
@@ -611,7 +612,8 @@ class QwenGPU(WarmPool, ProgramLRU):
 
                     def on_node(i, j, nd):
                         return mats[i][j].data if nd == gnode else self.numa_mats1[i][names[j]]
-                self.parts = moe_parts.ExpertParts.make(mats, E, moe_hidden(cfg), cfg.moe_inter, on_node)
+                self.parts = moe_parts.ExpertParts.make(mats, E, moe_hidden(cfg), cfg.moe_inter, on_node,
+                                                        allow_single=need_parts)
             self._register_experts()
             self._calib_nodes()
         self._host_keys = set(self.__dict__)        # the host half (runtime.remake)
@@ -926,7 +928,8 @@ class QwenGPU(WarmPool, ProgramLRU):
                                     b[:, :, :2].reshape(m.rows, m.cols // 16),
                                     np.zeros((m.rows, pad), np.uint8)], axis=1)
                 e = (np.ascontiguousarray(a).reshape(-1), Q8_R)
-            elif hasattr(self.model, "g") and self._f20(self.model.gname(name)):     # (not EXL3)
+            elif hasattr(self.model, "g") and F20_DENSE and getattr(self.model.g, "f20_dense", False) and self._f20(
+                    name if name in self.model.g.tensors else self.model.gname(name)):     # (not EXL3)
                 from reclank.backends.cpu.cops import kq_f32_to_f20
                 rows, rep = kq_f32_to_f20(np.asarray(m.data).view(np.float32).reshape(m.rows, m.cols), m.cols)
                 self._f20_rep = getattr(self, "_f20_rep", {})

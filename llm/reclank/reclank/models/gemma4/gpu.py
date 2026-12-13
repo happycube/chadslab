@@ -1029,14 +1029,21 @@ class SplitCompiler(PoolCompiler):
             hot = []
             gu_store, dn_store = np.zeros(16, np.uint8), np.zeros(16, np.uint8)
         else:
+            from reclank.backends.cpu import cops
             slots[hot] = np.arange(len(hot), dtype=np.int32)
-            gu_store = np.ascontiguousarray(hgu[hot])
-            dn_store = np.ascontiguousarray(hdn[hot])
+            all_e = len(hot) == gu_q.shape[0] and list(hot) == list(range(gu_q.shape[0]))
+            if all_e:
+                gu_store = np.ascontiguousarray(hgu)
+                dn_store = np.ascontiguousarray(hdn)
+            else:
+                gu_store = cops.gather_bytes(hgu, hot)
+                dn_store = cops.gather_bytes(hdn, hot)
         self.hot_stores[layer] = (list(hot), gu_store, dn_store, slots)
-        if not q4x:
-            for store, scales in ((gu_q[hot], gu_s), (dn_q[hot], dn_s)):
-                half = store[..., :2].copy().view(np.float16)[..., 0].astype(np.float32)
-                if not np.array_equal(half, scales[hot]):
+        if not q4x and hot:
+            from reclank.backends.cpu import cops
+            idx_chk = None if (len(hot) == gu_q.shape[0] and list(hot) == list(range(gu_q.shape[0]))) else hot
+            for store, scales in ((gu_store, gu_s), (dn_store, dn_s)):
+                if not cops.q40_check_scales(store, scales, idx_chk):
                     raise ValueError("an expert has float32 scales that are not its float16 "
                                      "scales")
         if self.resident:

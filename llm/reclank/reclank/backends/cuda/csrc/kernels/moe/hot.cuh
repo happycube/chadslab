@@ -227,7 +227,7 @@ __device__ __forceinline__ void hot_rows_xr(const uint8_t *we, const float *x, i
     extern __shared__ float hot_xs[];
     const float4 *src = (const float4 *)x;
     for (int i = threadIdx.x; i < cols / 4; i += blockDim.x) {
-        ((float4 *)hot_xs)[i] = src[i];
+        ((float4 *)hot_xs)[i] = kq_ldx4(src + i);
     }
     __syncthreads();
     size_t rb = (size_t)(cols / 32) * 18;
@@ -244,7 +244,7 @@ __device__ __forceinline__ void hot_rows_xr(const uint8_t *we, const float *x, i
             for (int p = 0; p < HOT_XP; ++p) {
                 wr[p] = we + (size_t)(row0 + rr + p < rows ? row0 + rr + p : rows - 1) * rb;
             }
-            int4_rows_p<true, HOT_XP>(wr, hot_xs, cols, v);
+            int4_rows_p<true, HOT_XP, true>(wr, hot_xs, cols, v);
             if (threadIdx.x % 32 == 0) {
 #pragma unroll
                 for (int p = 0; p < HOT_XP; ++p) {
@@ -262,7 +262,7 @@ __device__ __forceinline__ void hot_rows_xr(const uint8_t *we, const float *x, i
         if (row >= rows) {
             return;
         }
-        float v = int4_row<Q4S>(we + (size_t)row * rb, hot_xs, cols);
+        float v = int4_row<Q4S, true>(we + (size_t)row * rb, hot_xs, cols);
         if (threadIdx.x % 32 == 0) {
             out[row] = v;
         }

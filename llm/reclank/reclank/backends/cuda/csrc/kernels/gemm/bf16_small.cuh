@@ -127,14 +127,15 @@ __global__ void __launch_bounds__(32 * KQ_RPB, BF12_R_MINB) k_kq_linear_bf12_r(c
  * rows keep a warp a row: Inkling's 3 message gates of 64 x 2304 in 12 blocks of 16 rows took 37.7 us, in 48 of
  * 4 rows 22), and the rows of its blocks */
 #define BF12_RW 4
+#define BF12_RW1 2
 #define BF12_RW_ROWS 1024
 __host__ __device__ __forceinline__ int bf12_rn_rw(int rows, int cols)
 {
     return bf12_lanes(cols) == 32 && rows >= BF12_RW_ROWS;
 }
-__host__ __device__ __forceinline__ int bf12_rn_rpb(int rows, int cols)
+__host__ __device__ __forceinline__ int bf12_rn_rpb(int rows, int cols, int t = 2)
 {
-    return bf12_rn_rw(rows, cols) ? KQ_RPB * BF12_RW : bf12_rpb(cols);
+    return bf12_rn_rw(rows, cols) ? KQ_RPB * (t == 1 ? BF12_RW1 : BF12_RW) : bf12_rpb(cols);
 }
 template <int NT>
 __global__ void __launch_bounds__(32 * KQ_RPB, BF12_R_MINB) k_kq_linear_bf12_rn(const gp_rec *r0, const int64_t *e,
