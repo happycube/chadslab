@@ -61,15 +61,18 @@ KINDS = ("chat", "embed", "speech", "music", "asr", "upscale", "stereo", "interp
 
 MODELS = [
     # ---- chat (python -m server, port 8080)
-    Model("gemma4-26b", "Gemma 4 26B-A4B (QAT Q4_K_XL)", "chat",
-          "unsloth/gemma-4-26B-A4B-it-qat-GGUF", "gemma-4-26B-unsloth-UD-Q4_K_XL", 15.44, "Apache-2.0 (Gemma 4)",
-          files=["gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"],
+    Model("gemma4-26b", "Gemma 4 26B-A4B (QAT Q4_K_XL, MTP drafter)", "chat",
+          "unsloth/gemma-4-26B-A4B-it-qat-GGUF", "gemma-4-26B-unsloth-UD-Q4_K_XL", 15.70, "Apache-2.0 (Gemma 4)",
+          files=["gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf", "mtp-gemma-4-26B-A4B-it.gguf"],
           gpu=Need(16, 7, "docs/MAXWELL_PLAN.md 3.5 (an 8 GB card: dense, cache and hot experts; "
                    "the cold 9 GB of experts on the CPU); models/gemma4/engine.py SMALL_CARD", est=True),
           cpu=Need(17, 0, "the file (14.2 GB) and the cache", est=True),
           args="--model {d}/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --mmproj {d}/mmproj-BF16.gguf",
-          gpu_args="--backend cuda", cpu_args="--backend cpu", first=1,
-          notes=["README Quick start: a good first model"]),
+          gpu_args="--backend cuda --drafter {d}/mtp-gemma-4-26B-A4B-it.gguf", cpu_args="--backend cpu", first=1,
+          notes=["README Quick start: a good first model",
+                 "MTP on the GPU when the drafter is in the folder (--mtp 0: off): unsloth's, -55 dB from Google's "
+                 "bf16 assistant (its q4_0 GGUF -26 dB), the bf16's acceptance; the P6000's server 55 -> 66 tok/s "
+                 "(plain decode's text)"]),
     Model("gemma4-12b", "Gemma 4 12B (QAT Q4_K_XL, MTP drafter)", "chat",
           "unsloth/gemma-4-12B-it-qat-GGUF", "gemma-4-12B-unsloth-UD-Q4_K_XL", 7.15, "Apache-2.0 (Gemma 4)",
           files=["gemma-4-12B-it-qat-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf", "mtp-gemma-4-12B-it.gguf"],
@@ -214,11 +217,11 @@ MODELS = [
           gpu=Need(36, 22, "measured on a 24 GB card: 22.9 GB at --ctx 131072 (every expert on the card); the "
                    "server in use 33 GB anonymous (about 6 GB of it 4 held conversations) beside the "
                    "checkpoint's pages (docs/INKLING2.md)", est=True),
-          min_cc=8.0,
           args="--model {d}", gpu_args="--backend cuda", model_id="inkling-2-mini",
           notes=["the longest context on a 24 GB card: add --ctx 131072 (the default 32768)",
                  "images (the tower is in the checkpoint: no --mmproj), tools, reasoning_effort none to max",
-                 "the GPU only, tested on Ampere (an RTX 3090); needs the regex and jinja2 modules",
+                 "the GPU only, tested on Ampere (an RTX 3090) and Pascal (a Quadro P6000); needs the regex and "
+                 "jinja2 modules",
                  "the drafter: --mtp N (off: slower than plain decode now)"]),
     Model("glm53-flash", "GLM-5.3-Flash (EXL3 4.05 bpw)", "chat",
           "turboderp/GLM-5.3-Flash-exl3", "GLM-5.3-Flash-exl3-4.05bpw", 165.15, "MIT", revision="4.05bpw",
