@@ -31,8 +31,8 @@ __global__ void __launch_bounds__(256) k_mxf8_gemv(const uint8_t *w, int rows, i
             for (int u = 0; u < 4; ++u) {
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    q[u][r] = *(const uint32_t *)(wr + (size_t)r * rb + c + 128 * u);
-                    s[u][r] = e8m0f(wr[(size_t)r * rb + cols + (c + 128 * u) / 32]);
+                    q[u][r] = kq_ldcg((const uint32_t *)(wr + (size_t)r * rb + c + 128 * u));
+                    s[u][r] = e8m0f(kq_ldca(wr + (size_t)r * rb + cols + (c + 128 * u) / 32));
                 }
             }
 #pragma unroll
@@ -45,8 +45,8 @@ __global__ void __launch_bounds__(256) k_mxf8_gemv(const uint8_t *w, int rows, i
             float s[R];
 #pragma unroll
             for (int r = 0; r < R; ++r) {
-                q[r] = *(const uint32_t *)(wr + (size_t)r * rb + c);
-                s[r] = e8m0f(wr[(size_t)r * rb + cols + c / 32]);
+                q[r] = kq_ldcg((const uint32_t *)(wr + (size_t)r * rb + c));
+                s[r] = e8m0f(kq_ldca(wr + (size_t)r * rb + cols + c / 32));
             }
             mxf8_step<R, NT>(q, s, x0 + c, (size_t)cols, tn, acc);
         }
@@ -100,7 +100,7 @@ __global__ void __launch_bounds__(256) k_mxf8_gemv_s(const uint8_t *w, int rows,
             __syncthreads();
             for (int i = threadIdx.x; i < NT * (span / 4); i += 256) {
                 int jj = i / (span / 4), c4 = 4 * (i % (span / 4));
-                float4 v = jj < tn ? mxf8_bf16r4(*(const float4 *)(x0 + (size_t)jj * cols + cb + c4))
+                float4 v = jj < tn ? mxf8_bf16r4(kq_ldx4((const float4 *)(x0 + (size_t)jj * cols + cb + c4)))
                                    : make_float4(0.f, 0.f, 0.f, 0.f);
                 *(float4 *)&xsm[jj][c4] = v;
             }
@@ -117,8 +117,8 @@ __global__ void __launch_bounds__(256) k_mxf8_gemv_s(const uint8_t *w, int rows,
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
                         const int c = cb + 4 * lane + 128 * u;
-                        q[u][r] = *(const uint32_t *)(wr + (size_t)r * rb + c);
-                        s[u][r] = e8m0f(wr[(size_t)r * rb + cols + c / 32]);
+                        q[u][r] = kq_ldcg((const uint32_t *)(wr + (size_t)r * rb + c));
+                        s[u][r] = e8m0f(kq_ldca(wr + (size_t)r * rb + cols + c / 32));
                     }
                 }
             }

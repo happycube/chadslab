@@ -253,7 +253,7 @@ __global__ void __launch_bounds__(256) k_hc_pre_down(const gp_rec *r, const int6
     const float *hn = DP(const float, 0);
     for (int i = threadIdx.x; i < t * hid / 4; i += 256) {
         int j = i / (hid / 4), c = i % (hid / 4);
-        ((float4 *)hx)[j * (hid / 4) + hc_sw4(c)] = ((const float4 *)(hn + ((size_t)j * hc + s) * hid))[c];
+        ((float4 *)hx)[j * (hid / 4) + hc_sw4(c)] = kq_ldx4((const float4 *)(hn + ((size_t)j * hc + s) * hid) + c);
     }
     __syncthreads();
     const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -436,7 +436,7 @@ __global__ void __launch_bounds__(256) k_hc_pre_down_q8_t(const gp_rec *r, const
     const float *hn = DP(const float, 0);
     for (int i = threadIdx.x; i < t * hid / 4; i += 256) {
         int j = i / (hid / 4), c = i % (hid / 4);
-        ((float4 *)hx)[j * (hid / 4) + hc_sw4(c)] = ((const float4 *)(hn + ((size_t)j * hc + s) * hid))[c];
+        ((float4 *)hx)[j * (hid / 4) + hc_sw4(c)] = kq_ldx4((const float4 *)(hn + ((size_t)j * hc + s) * hid) + c);
     }
     __syncthreads();
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -454,8 +454,8 @@ __global__ void __launch_bounds__(256) k_hc_pre_down_q8_t(const gp_rec *r, const
                                      : DP(const uint8_t, 3) + (size_t)(row - lr) * rb);
         const __half *ds = (const __half *)(w + HD);
         for (int c0 = s * hid + 16 * lane; c0 < (s + 1) * hid; c0 += 512) {
-            uint4 q = *(const uint4 *)(w + c0);
-            float d = __half2float(ds[c0 >> 5]);
+            uint4 q = kq_ldcg((const uint4 *)(w + c0));
+            float d = __half2float(kq_ldca(ds + (c0 >> 5)));
             hc_q8_fma16_nt<NT>(q, d, hx, hid, c0 - s * hid, t, sum);
         }
     } else {
@@ -535,8 +535,8 @@ __global__ void __launch_bounds__(256) k_hc_pre_up_q8_t(const gp_rec *r, const i
                 g[j] = 0.f;
             }
             if (c0 < lr) {
-                uint4 q = *(const uint4 *)(w + c0);
-                float d = __half2float(ds[c0 >> 5]);
+                uint4 q = kq_ldcg((const uint4 *)(w + c0));
+                float d = __half2float(kq_ldca(ds + (c0 >> 5)));
                 hc_q8_fma16_nt<NT>(q, d, la, lr, c0, t, g);
             }
             #pragma unroll

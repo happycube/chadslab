@@ -61,13 +61,13 @@ template <bool Q4S>
 __device__ __forceinline__ uint32_t int4_blk(const uint8_t *wr, int cols, int b, int sub, float *d)
 {
     if (Q4S) {
-        *d = __half2float(((const __half *)(wr + cols / 2))[b]);
-        return *(const uint32_t *)(wr + 16 * b + 4 * sub);
+        *d = __half2float(__ushort_as_half(kq_ldca(((const uint16_t *)(wr + cols / 2)) + b)));
+        return kq_ldcg((const uint32_t *)(wr + 16 * b + 4 * sub));
     }
     const uint8_t *blk = wr + (size_t)b * 18;
-    *d = __half2float(__ushort_as_half(*(const uint16_t *)blk));
+    *d = __half2float(__ushort_as_half(kq_ldca((const uint16_t *)blk)));
     const uint16_t *qp = (const uint16_t *)(blk + 2 + 4 * sub);
-    return (uint32_t)qp[0] | ((uint32_t)qp[1] << 16);
+    return (uint32_t)kq_ldca(qp) | ((uint32_t)kq_ldca(qp + 1) << 16);
 }
 
 /* int4_blk's loads alone: the codes, and the bits of d (int4_rows_p converts them where it uses them) */
@@ -75,16 +75,16 @@ template <bool Q4S>
 __device__ __forceinline__ uint32_t int4_blk_raw(const uint8_t *wr, int cols, int b, int sub, uint16_t *dh)
 {
     if (Q4S) {
-        *dh = ((const uint16_t *)(wr + cols / 2))[b];
-        return *(const uint32_t *)(wr + 16 * b + 4 * sub);
+        *dh = kq_ldca(((const uint16_t *)(wr + cols / 2)) + b);
+        return kq_ldcg((const uint32_t *)(wr + 16 * b + 4 * sub));
     }
     const uint8_t *blk = wr + (size_t)b * 18;
-    *dh = *(const uint16_t *)blk;
+    *dh = kq_ldca((const uint16_t *)blk);
     const uint16_t *qp = (const uint16_t *)(blk + 2 + 4 * sub);
-    return (uint32_t)qp[0] | ((uint32_t)qp[1] << 16);
+    return (uint32_t)kq_ldca(qp) | ((uint32_t)kq_ldca(qp + 1) << 16);
 }
 
-template <bool Q4S = false>
+template <bool Q4S = false, bool XSMEM = false>
 __device__ __forceinline__ float int4_row(const uint8_t *wr, const float *x, int cols)
 {
     int lane = threadIdx.x % 32;
@@ -94,8 +94,10 @@ __device__ __forceinline__ float int4_row(const uint8_t *wr, const float *x, int
     for (int b = lane >> 2; b < blocks; b += 8) {
         float d;
         uint32_t q = int4_blk<Q4S>(wr, cols, b, sub, &d);
-        float4 xl = *(const float4 *)(x + b * 32 + 4 * sub);
-        float4 xh = *(const float4 *)(x + b * 32 + 16 + 4 * sub);
+        const float4 *pl = (const float4 *)(x + b * 32 + 4 * sub);
+        const float4 *ph = (const float4 *)(x + b * 32 + 16 + 4 * sub);
+        float4 xl = XSMEM ? *pl : kq_ldx4(pl);
+        float4 xh = XSMEM ? *ph : kq_ldx4(ph);
         float acc = int4_part(q, xl, xh);
         sum += d * acc;
     }
@@ -110,7 +112,7 @@ __device__ __forceinline__ float int4_row(const uint8_t *wr, const float *x, int
  * and for Q4S ptxas put the loads of d after the products' x (the hot experts on the Quadro M4000: two
  * latencies a pass). The same lanes and sums as int4_row: the same bits. (x rotated as int4_stage_x: no
  * faster here.) */
-template <bool Q4S, int R>
+template <bool Q4S, int R, bool XSMEM = false>
 __device__ __forceinline__ void int4_rows_p(const uint8_t *const *wr, const float *x, int cols, float *sum)
 {
     const int lane = threadIdx.x % 32, sub = lane & 3, blocks = cols / 32;
@@ -132,8 +134,10 @@ __device__ __forceinline__ void int4_rows_p(const uint8_t *const *wr, const floa
             dn[r] = 0;
             qn[r] = more ? int4_blk_raw<Q4S>(wr[r], cols, b + 8, sub, &dn[r]) : 0u;
         }
-        const float4 xl = *(const float4 *)(x + b * 32 + 4 * sub);
-        const float4 xh = *(const float4 *)(x + b * 32 + 16 + 4 * sub);
+        const float4 *pl = (const float4 *)(x + b * 32 + 4 * sub);
+        const float4 *ph = (const float4 *)(x + b * 32 + 16 + 4 * sub);
+        const float4 xl = XSMEM ? *pl : kq_ldx4(pl);
+        const float4 xh = XSMEM ? *ph : kq_ldx4(ph);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const float acc = int4_part(q[r], xl, xh);
@@ -155,6 +159,8 @@ template <bool Q4S = false>
 __global__ void k_int4_linear(const gp_rec *r, const int64_t *e, int xk, int wk, int ok,
                               int rk, int ck);
 __global__ void k_int4_multi4(const gp_rec *r, const int64_t *e, int xk, int ck, int m0);
+__global__ void __launch_bounds__(32 * ROWS_PER_BLOCK, 4) k_int4_multi4_r2(const gp_rec *r, const int64_t *e,
+                                                                           int xk, int ck, int m0);
 
 /* ---- the int4 rows of a step on a GPU without dp4a (Maxwell): int4_row's lanes, sums and order (the same
  * bits), the data by other paths. int4_row read 4 bytes of a block a lane as two 2-byte loads and x from

@@ -829,34 +829,71 @@ void rc_kq_nv4_pack(const int64_t *wp, const int64_t *sp, const float *g, int n,
 }
 
 /* The NVFP4 matrices of n experts (as rc_kq_nv4_pack; rows a multiple of 16)
- * to KQ_NVX groups: dst gets n matrices of rows / 16 groups. */
-void rc_kq_nvx_pack(const int64_t *wp, const int64_t *sp, const float *g, int n, int rows, int cols,
-                 uint8_t *dst)
+ * to KQ_NVX groups: dst gets n matrices of rows / 16 groups. row_stride: rows
+ * of w/s between consecutive output rows (1 contiguous; 2 interleaved w13). */
+void rc_kq_nvx_pack_strided(const int64_t *wp, const int64_t *sp, const float *g, int n, int rows, int cols,
+                            int row_stride, uint8_t *dst)
 {
     size_t gb = 16 * kq_row_bytes(KQ_NVX, cols);
-    int ng = rows / 16;
+    int ng = rows / 16, nb = cols / 32;
+    size_t wrow_b = (size_t)row_stride * (cols / 2), srow_b = (size_t)row_stride * (cols / 16);
     #pragma omp parallel for schedule(static)
     for (int64_t x = 0; x < (int64_t)n * ng; ++x) {
         int e = (int)(x / ng), g0 = 16 * (int)(x % ng);
         const uint8_t *w = (const uint8_t *)(intptr_t)wp[e];
         const uint8_t *s = (const uint8_t *)(intptr_t)sp[e];
         uint8_t *o = dst + (size_t)x * gb;
-        memset(o, 0, gb);
+        memset(o, 0, 16);
         memcpy(o, &g[e], 4);
-        for (int b = 0; b < cols / 32; ++b) {
+#if defined(__SSE2__)
+        const __m128i m0f = _mm_set1_epi8(0x0f);
+        const __m128i mf0 = _mm_set1_epi8((char)0xf0);
+#endif
+        for (int b = 0; b < nb; ++b) {
             uint8_t *blk = o + 16 + (size_t)b * KQ_NVX_BB;
-            for (int r = 0; r < 16; ++r) {
-                const uint8_t *wr = w + (size_t)(g0 + r) * (cols / 2) + 16 * b;
-                for (int v = 0; v < 32; ++v) {
-                    int c = (wr[v / 2] >> (4 * (v % 2))) & 15;      /* value 2i: the low 4 bits */
-                    blk[32 * (v / 4) + 4 * (r % 8) + v % 4] |= (uint8_t)(c << (r < 8 ? 0 : 4));
+            for (int r = 0; r < 8; ++r) {
+                const uint8_t *wl = w + (size_t)(g0 + r) * wrow_b + 16 * b;
+                const uint8_t *wh = w + (size_t)(g0 + r + 8) * wrow_b + 16 * b;
+#if defined(__SSE2__)
+                __m128i a = _mm_loadu_si128((const __m128i *)wl);
+                __m128i c = _mm_loadu_si128((const __m128i *)wh);
+                __m128i lo = _mm_or_si128(_mm_and_si128(a, m0f), _mm_slli_epi16(_mm_and_si128(c, m0f), 4));
+                __m128i hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a, 4), m0f), _mm_and_si128(c, mf0));
+                __m128i p0 = _mm_unpacklo_epi8(lo, hi);
+                __m128i p1 = _mm_unpackhi_epi8(lo, hi);
+                uint32_t u0[4], u1[4];
+                _mm_storeu_si128((__m128i *)u0, p0);
+                _mm_storeu_si128((__m128i *)u1, p1);
+                for (int st = 0; st < 4; ++st) {
+                    memcpy(blk + 32 * st + 4 * r, &u0[st], 4);
+                    memcpy(blk + 32 * (st + 4) + 4 * r, &u1[st], 4);
                 }
-                const uint8_t *sr = s + (size_t)(g0 + r) * (cols / 16) + 2 * b;
-                blk[256 + r] = sr[0];
-                blk[272 + r] = sr[1];
+#else
+                for (int st = 0; st < 8; ++st) {
+                    uint8_t a0 = wl[2 * st], a1 = wl[2 * st + 1];
+                    uint8_t c0 = wh[2 * st], c1 = wh[2 * st + 1];
+                    uint8_t *dst4 = blk + 32 * st + 4 * r;
+                    dst4[0] = (uint8_t)((a0 & 15) | ((c0 & 15) << 4));
+                    dst4[1] = (uint8_t)((a0 >> 4) | (c0 & 0xf0));
+                    dst4[2] = (uint8_t)((a1 & 15) | ((c1 & 15) << 4));
+                    dst4[3] = (uint8_t)((a1 >> 4) | (c1 & 0xf0));
+                }
+#endif
+                const uint8_t *sl = s + (size_t)(g0 + r) * srow_b + 2 * b;
+                const uint8_t *sh = s + (size_t)(g0 + r + 8) * srow_b + 2 * b;
+                blk[256 + r] = sl[0];
+                blk[272 + r] = sl[1];
+                blk[256 + r + 8] = sh[0];
+                blk[272 + r + 8] = sh[1];
             }
         }
     }
+}
+
+void rc_kq_nvx_pack(const int64_t *wp, const int64_t *sp, const float *g, int n, int rows, int cols,
+                 uint8_t *dst)
+{
+    rc_kq_nvx_pack_strided(wp, sp, g, n, rows, cols, 1, dst);
 }
 
 /* The E4M3 block scales of an NVFP4 matrix (rows x c scales) from the CSF
@@ -903,6 +940,29 @@ void rc_csf_decode(const uint8_t *fixed, int rows, int c, const uint32_t *exc, i
         sub += (out[i] & 0x78) == 0 && (out[i] & 7) != 0;
     }
     stats[0] = bad_base, stats[1] = bad_exc, stats[2] = inside, stats[3] = maxb, stats[4] = zeros, stats[5] = sub;
+}
+
+/* Batch OpenMP CSF decode for n matrices of rows x c E4M3 scales into out (n x rows x c). */
+void rc_csf_decode_batch(const int64_t *fixed_p, const int64_t *exc_p, const int64_t *exc_n, int n, int rows, int c,
+                         uint8_t *out, int64_t *stats)
+{
+    size_t per = (size_t)rows * c;
+    int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+    #pragma omp parallel for schedule(static) reduction(+ : s0, s1, s2, s4, s5) reduction(max : s3)
+    for (int e = 0; e < n; ++e) {
+        int64_t st[6];
+        rc_csf_decode((const uint8_t *)(intptr_t)fixed_p[e], rows, c, (const uint32_t *)(intptr_t)exc_p[e],
+                      exc_n[e], out + (size_t)e * per, st);
+        s0 += st[0];
+        s1 += st[1];
+        s2 += st[2];
+        if (st[3] > s3) {
+            s3 = st[3];
+        }
+        s4 += st[4];
+        s5 += st[5];
+    }
+    stats[0] = s0, stats[1] = s1, stats[2] = s2, stats[3] = s3, stats[4] = s4, stats[5] = s5;
 }
 
 /* Copy n rows of bytes bytes from the addresses addrs (rows of a memory map
@@ -1216,6 +1276,7 @@ static float kq_bf16f(uint16_t h)
 void rc_kq_bf16_to_bf12(const uint16_t *src, int64_t rows, int cols, uint8_t *dst, double *rep)
 {
     size_t rb = kq_row_bytes(KQ_BF12, cols);
+    size_t used = (size_t)cols + cols / 2 + cols / 32;
     int ng = cols / 32;
     double nz = 0, ncol = 0, nbad = 0, big = 0, ss = 0;
     int nt = omp_get_max_threads();
@@ -1226,8 +1287,63 @@ void rc_kq_bf16_to_bf12(const uint16_t *src, int64_t rows, int cols, uint8_t *ds
         int th = omp_get_thread_num();
         const uint16_t *w = src + (size_t)r * cols;
         uint8_t *o = dst + (size_t)r * rb;
-        memset(o, 0, rb);
+        if (rb > used) {
+            memset(o + used, 0, rb - used);
+        }
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+        const __m512i v255 = _mm512_set1_epi16(255);
+        const __m512i v80 = _mm512_set1_epi16(0x80);
+        const __m512i v7f = _mm512_set1_epi16(0x7f);
+        __m512d ssd = _mm512_setzero_pd();
+#endif
         for (int g = 0; g < ng; ++g) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+            {
+                __m512i v = _mm512_loadu_si512((const void *)(w + 32 * g));
+                __m512i ev = _mm512_and_si512(_mm512_srli_epi16(v, 7), v255);
+                __m256i ev_lo = _mm512_castsi512_si256(ev);
+                __m256i ev_hi = _mm512_extracti64x4_epi64(ev, 1);
+                __m256i mx16 = _mm256_max_epu16(ev_lo, ev_hi);
+                __m256i mn16 = _mm256_min_epu16(ev_lo, ev_hi);
+                __m128i mx8 = _mm_max_epu16(_mm256_castsi256_si128(mx16), _mm256_extracti128_si256(mx16, 1));
+                __m128i mn8 = _mm_min_epu16(_mm256_castsi256_si128(mn16), _mm256_extracti128_si256(mn16, 1));
+                mx8 = _mm_max_epu16(mx8, _mm_srli_si128(mx8, 8));
+                mn8 = _mm_min_epu16(mn8, _mm_srli_si128(mn8, 8));
+                mx8 = _mm_max_epu16(mx8, _mm_srli_si128(mx8, 4));
+                mn8 = _mm_min_epu16(mn8, _mm_srli_si128(mn8, 4));
+                mx8 = _mm_max_epu16(mx8, _mm_srli_si128(mx8, 2));
+                mn8 = _mm_min_epu16(mn8, _mm_srli_si128(mn8, 2));
+                int E5 = _mm_extract_epi16(mx8, 0);
+                int emin = _mm_extract_epi16(mn8, 0);
+                if (E5 < 255 && E5 - emin <= 15) {
+                    uint16_t col_h = (uint16_t)(0x8000u | ((unsigned)(E5 - 15) << 7));
+                    if (E5 < 15 || _mm512_cmpeq_epi16_mask(v, _mm512_set1_epi16((short)col_h)) == 0) {
+                        o[cols + cols / 2 + g] = (uint8_t)E5;
+                        __m512i lm = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(v, 8), v80),
+                                                     _mm512_and_si512(v, v7f));
+                        _mm256_storeu_si256((__m256i *)(o + 32 * g), _mm512_cvtepi16_epi8(lm));
+                        __m512i gap = _mm512_sub_epi16(_mm512_set1_epi16((short)E5), ev);
+                        __m256i gp = _mm256_or_si256(_mm512_castsi512_si256(gap),
+                                                     _mm256_slli_epi16(_mm512_extracti64x4_epi64(gap, 1), 4));
+                        _mm_storeu_si128((__m128i *)(o + cols + 16 * g), _mm256_cvtepi16_epi8(gp));
+                        /* float64 sum of squares (4 x 8 doubles) */
+                        __m256i v0 = _mm512_castsi512_si256(v);
+                        __m256i v1 = _mm512_extracti64x4_epi64(v, 1);
+                        __m256 f0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(v0)), 16));
+                        __m256 f1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(v0, 1)), 16));
+                        __m256 f2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(v1)), 16));
+                        __m256 f3 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(v1, 1)), 16));
+                        __m512d d0 = _mm512_cvtps_pd(f0), d1 = _mm512_cvtps_pd(f1);
+                        __m512d d2 = _mm512_cvtps_pd(f2), d3 = _mm512_cvtps_pd(f3);
+                        ssd = _mm512_fmadd_pd(d0, d0, ssd);
+                        ssd = _mm512_fmadd_pd(d1, d1, ssd);
+                        ssd = _mm512_fmadd_pd(d2, d2, ssd);
+                        ssd = _mm512_fmadd_pd(d3, d3, ssd);
+                        continue;
+                    }
+                }
+            }
+#endif
             int E = 0;
             float gmax = 0.f;
             for (int j = 0; j < 32; ++j) {
@@ -1239,6 +1355,7 @@ void rc_kq_bf16_to_bf12(const uint16_t *src, int64_t rows, int cols, uint8_t *ds
                 }
             }
             o[cols + cols / 2 + g] = (uint8_t)E;
+            memset(o + cols + 16 * g, 0, 16);
             for (int j = 0; j < 32; ++j) {
                 uint16_t h = w[32 * g + j];
                 int sgn = h >> 15, e = (h >> 7) & 255, m = h & 127;
@@ -1281,6 +1398,11 @@ void rc_kq_bf16_to_bf12(const uint16_t *src, int64_t rows, int cols, uint8_t *ds
                 o[cols + 16 * g + (j & 15)] |= (uint8_t)(gap << (4 * (j >> 4)));
             }
         }
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+        double tmpd[8];
+        _mm512_storeu_pd(tmpd, ssd);
+        ss += tmpd[0] + tmpd[1] + tmpd[2] + tmpd[3] + tmpd[4] + tmpd[5] + tmpd[6] + tmpd[7];
+#endif
     }
     rep[0] = nz;
     rep[1] = ncol;
@@ -1324,4 +1446,35 @@ void rc_kq_bf12_to_bf16(const uint8_t *src, int64_t rows, int cols, uint16_t *ds
     for (int64_t r = 0; r < rows; ++r) {
         kq_bf12_row_bits(src + (size_t)r * rb, cols, dst + (size_t)r * cols);
     }
+}
+
+/* Gather n items of item_bytes each from src by idx into dst (OpenMP memcpy). */
+void rc_gather_bytes(const uint8_t *src, const int32_t *idx, int n, size_t item_bytes, uint8_t *dst)
+{
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < n; ++i) {
+        memcpy(dst + (size_t)i * item_bytes, src + (size_t)idx[i] * item_bytes, item_bytes);
+    }
+}
+
+/* Check that the float16 scales of n Q4_0 matrices (each bpe blocks of 18 bytes in q_store)
+ * match scales[idx[i]] (or scales[i] when idx is NULL). Returns 1 if all equal, 0 otherwise. */
+int rc_q40_check_scales(const uint8_t *q_store, const float *scales, const int32_t *idx, int n, int64_t bpe)
+{
+    int ok = 1;
+    #pragma omp parallel for schedule(static) reduction(& : ok)
+    for (int i = 0; i < n; ++i) {
+        if (!ok) {
+            continue;
+        }
+        const uint8_t *q = q_store + (size_t)i * (size_t)bpe * 18;
+        const float *s = scales + (size_t)(idx ? idx[i] : i) * (size_t)bpe;
+        for (int64_t b = 0; b < bpe; ++b) {
+            if (kq_h(q + (size_t)b * 18) != s[b]) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    return ok;
 }

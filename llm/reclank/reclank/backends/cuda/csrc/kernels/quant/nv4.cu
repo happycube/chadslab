@@ -18,7 +18,7 @@ __global__ void __launch_bounds__(256) k_nv4_gemv(const uint8_t *w, int rows, in
         e2t[threadIdx.x] = kq_e2m1x2(threadIdx.x);
     }
     for (int i = threadIdx.x; i < t * cols / 4; i += 256) {
-        ((float4 *)nxs)[i] = ((const float4 *)x)[i];
+        ((float4 *)nxs)[i] = kq_ldx4((const float4 *)x + i);
     }
     __syncthreads();
     const int row0 = (blockIdx.x * 8 + threadIdx.x / 32) * R, lane = threadIdx.x % 32;
@@ -43,8 +43,8 @@ __global__ void __launch_bounds__(256) k_nv4_gemv(const uint8_t *w, int rows, in
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const uint8_t *wr = w + (size_t)(row0 + r < rows ? row0 + r : row0) * rb;
-            q[r] = *(const uint32_t *)(wr + 16 * b + k0);
-            const uint16_t sc = *(const uint16_t *)(wr + cols / 2 + 2 * b);
+            q[r] = kq_ldcg((const uint32_t *)(wr + 16 * b + k0));
+            const uint16_t sc = kq_ldca((const uint16_t *)(wr + cols / 2 + 2 * b));
             s0[r] = kq_e4m3s(sc & 0xff);        /* (2^-8 e4m3: the 256 goes to g below) */
             s1[r] = kq_e4m3s(sc >> 8);
         }
@@ -67,7 +67,7 @@ __global__ void __launch_bounds__(256) k_nv4_gemv(const uint8_t *w, int rows, in
     }
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        const float g = row0 + r < rows ? *(const float *)(w + (size_t)(row0 + r) * rb + cols / 2 + cols / 16) : 0.f;
+        const float g = row0 + r < rows ? kq_ldcg((const float *)(w + (size_t)(row0 + r) * rb + cols / 2 + cols / 16)) : 0.f;
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
             float v = acc[r][j];
@@ -109,7 +109,7 @@ __global__ void __launch_bounds__(256) k_nv4_gemv2(const uint8_t *w, int rows, i
     }
     for (int i = threadIdx.x; i < t * SW / 4; i += blockDim.x) {
         const int j = i / (SW / 4), c4 = i % (SW / 4), b = c4 / 8, c = c4 % 8;
-        ((float4 *)nxs)[(size_t)j * (SW / 4) + 8 * b + (c + b) % 8] = ((const float4 *)(x + (size_t)j * cols + s0))[c4];
+        ((float4 *)nxs)[(size_t)j * (SW / 4) + 8 * b + (c + b) % 8] = kq_ldx4((const float4 *)(x + (size_t)j * cols + s0) + c4);
     }
     __syncthreads();
     for (int gr = blockIdx.x * nw + threadIdx.x / 32; gr < ngr; gr += gridDim.x * nw) {
@@ -133,8 +133,8 @@ __global__ void __launch_bounds__(256) k_nv4_gemv2(const uint8_t *w, int rows, i
 #pragma unroll
                 for (int u = 0; u < U; ++u) {
                     const int b = b0 + lane + 32 * u;
-                    q[r][u] = *(const uint4 *)(wr + 16 * b);
-                    sc[r][u] = *(const uint16_t *)(wr + cols / 2 + 2 * b);
+                    q[r][u] = kq_ldcg((const uint4 *)(wr + 16 * b));
+                    sc[r][u] = kq_ldca((const uint16_t *)(wr + cols / 2 + 2 * b));
                 }
             }
 #pragma unroll
@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(256) k_nv4_gemv2(const uint8_t *w, int rows, i
         }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const float g = row0 + r < rows ? *(const float *)(w + (size_t)(row0 + r) * rb + cols / 2 + cols / 16) : 0.f;
+            const float g = row0 + r < rows ? kq_ldcg((const float *)(w + (size_t)(row0 + r) * rb + cols / 2 + cols / 16)) : 0.f;
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 float v = acc[r][j];

@@ -122,17 +122,17 @@ static __device__ __forceinline__ void kq_rows_q8r_fast(const uint8_t *w, const 
         sum[j] = 0.f;
     }
     for (int c = 16 * lane; c < cols; c += 512) {
-        const uint4 q = *(const uint4 *)(w + c);
-        const float dc = __half2float(d[c >> 5]);
+        const uint4 q = kq_ldcg((const uint4 *)(w + c));
+        const float dc = __half2float(kq_ldca(d + (c >> 5)));
         #pragma unroll
         for (int j = 0; j < NT; ++j) {
             if (j < t) {
-                const uint4 xv = *(const uint4 *)(xq + (size_t)j * cols + c);
+                const uint4 xv = kq_ldca((const uint4 *)(xq + (size_t)j * cols + c));
                 int si = rc_dp4a((int)q.x, (int)xv.x, 0);
                 si = rc_dp4a((int)q.y, (int)xv.y, si);
                 si = rc_dp4a((int)q.z, (int)xv.z, si);
                 si = rc_dp4a((int)q.w, (int)xv.w, si);
-                sum[j] += (float)si * (dc * xs[(size_t)j * np + (c >> 5)]);
+                sum[j] += (float)si * (dc * kq_ldca(xs + (size_t)j * np + (c >> 5)));
             }
         }
     }

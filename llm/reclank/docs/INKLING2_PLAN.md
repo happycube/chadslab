@@ -785,3 +785,25 @@ The work for Pascal (all at a 175 W limit; the kernels take these paths only wit
   --cuda-graph-trace=node` faults in prefill groups, so trace prompts with graphs off.
 - **Failing on master already, not from this work:** check_mxf8 (MXFP8 linears of 64+ tokens) and check_nvx_hot
   (a GPU group against the CPU's).
+
+### Second pass on Xeon W-2133 (AVX-512, no VNNI) + Quadro P6000
+
+Further CPU-load and Pascal GPU work (all Pascal paths stay behind `__CUDA_ARCH__ < 700` / `KQ_PASCAL_LD` or
+`!gg_caps.tc` / `!g->tc`; `sm_86` cross-compiles cleanly with Ampere paths unchanged or improved):
+
+| Part | Change | Before | After |
+|---|---|---|---|
+| model load (CPU) | `rc_kq_nvx_pack_strided` (SSE2 nibble-pack, zero-copy strided mmap slices, no full-buffer `memset`), AVX-512F/BW/VL fast path in `rc_kq_bf16_to_bf12`, vectorized MXFP8 copy (`inkling2_st.py`). Bit-exact (`check_inkling2_st`: 0.00e+00) | 36.5 s (full+MTP), vision 5 s | 18.1 s (full+MTP; 13 s without MTP), vision 1 s |
+| Pascal unpacks | `kt_e2m1x4` (two `__byte_perm` lookups + sign-mask select) and `bf12_pair` / `kq_bf12_dec16` (shift+or) avoid `* 0xffu` / `* 0x00010001u` (`XMAD`) and `__vsub4` on `sm_61` | — | feeds all NVFP4 and BF12 kernels |
+| step BF12 products | `k_kq_linear_bf12_r<1, 2>` and `_rn<1>` (`BF12_RW1 = 2` rows/warp on `rows >= 1024`, `RECLANK_GPU_BF12_R1`, default on `!gg_caps.tc`); `k_bf12_head` uses `kq_ldw16`/`kq_ldw1`/`kq_ldx4` and `BF12_R_MINB` | 10.81 ms | 9.46 ms (head 365 GB/s, 92% of peak) |
+| step NVFP4 experts | `k_ink_nvx`: hoist `128 *` out of 4-step loops in `ink_nvx_blk` (exact int32), `NQ = 1` on `sm_61` (56 regs, 0 spill vs 96 regs), explicit `kq_ldca`/`kq_ldcg` on generic record pointers | GU 121 us, DN 82 us | GU 101 us, DN 69 us |
+| step router | `k_ink_router`: direct `float4` F32 dot with `kq_ldcg`/`kq_ldx4` (60 regs, 0 spill vs 80 regs, 64 B stack; `cols % 4 == 0` guard) | 0.81 ms | 0.74 ms |
+| step + prompt attention | `k_ink_attn_g<G, RPOW2>` and `k_ink_attn_f<G, RPOW2>`: power-of-2 ring mask (`kp & (ring - 1)` eliminates `XMAD` modulo), 64-bit `uint2` `kq_ldcg` K/V loads in `k_ink_attn_g` and `kq_ldcg`/`kq_ldca` in `k_ink_attn_f` | step 2.55 ms; prompt 600 ms | step 2.30 ms; prompt 513 ms |
+| fused residual/mix norms & verify `t = 4` fix | `k_ink_resn<NP, NT_TH, MQ>` and `k_ink_mixn<NP, NT_TH>`: `16x160` grid on Pascal (`32x96` on Volta+), `MQ = 1` specialization (77 regs, 0 spill vs 103 regs, 48 B stack), fixed `NP`-block 2-phase barrier across all `t` rows (fixes cross-row packed-buffer aliasing race and `ink_rn_barrier` fence ordering, and adds an unconditional `__syncthreads()` after `if (own)` to work around a `ptxas` `sm_61` warp-reconvergence bug on half-divergent `H = 2304`). Re-enables `RECLANK_GPU_INK_RESN_T = 4` default on Pascal | step `resn` 2.97 ms, `mixn` 0.60 ms; verify `t = 4` broken with fused kernels | step `resn` 2.55 ms, `mixn` 0.53 ms; verify `t = 4` exact (160/160) |
+| prompt MXFP8 experts (layers 20-23) | `k_ink_qmoe_mx_f<DN>` on `!g->tc`: double-buffered float32 tiled GEMM (128 rows x `BN = 16/32/64` tail-specialized, 16 cols/step, 25.6 KB shared -> 2 blocks/SM, `ink_e4m3x4` decode) | 516 ms | 286 ms (1.80x) |
+
+- **Load:** full model + MTP 36.5 s -> 18.1 s (2.0x; `make[nvx]` 17.7 s -> 2.0 s, `make[mat]` 2.0 s -> 0.38 s); vision tower 5 s -> 1 s.
+- **Prompts (2000 tokens, warm, graph on):** 4.37 s (458 tok/s) -> 4.02 s (498 tok/s); `check_inkling2_gpu` doc KL median 5.09e-04, top-1 1964/2000.
+- **Decode (1000 tokens):** GPU step 30.0 ms -> 26.3 ms (wall median 27.05 ms with GPU sampling; `check_inkling2_gpu` step median 26.5 ms); `check_inkling2_dspark` plain 33.1 -> 37.6-37.9 tok/s (+14%).
+- **Drafter (verify `t = 4` re-enabled):** `check_inkling2_dspark` (`N = 160`, 160/160 exact against plain on all `K`): `K = 1` 39.7 tok/s, `K = a3` 39.1 tok/s, `K = 2` 38.5 tok/s, `K = 3` 36.7 tok/s against 37.6 tok/s plain (`K = 1`, `K = 2`, and `K = a3` now beat plain decode; `check_inkling2_reject` at `T = 1.0`: `K = 3` 38.2 and `K = 1` 37.9 against 37.8 plain).
+- **Verification:** `check_inkling2_st`, `check_inkling2_ops` (worst -101.6 dB), `check_inkling2_gpu` (text 30/30, chat 48/48, doc 1964/2000), `check_inkling2_dspark` (160/160), `check_inkling2_sample` (0/2400 draws differ), `check_inkling2_reject`, `check_inkling2_vision_gpu` (cosine min 1.000000), and unit tests (`test_opcodes`, `test_adaptive_drafts`, `test_gemma4_bf12`, 25/25) all PASS; CPU `avx512`/`avx2`/`scalar` and CUDA `sm_61`/`sm_86` all build cleanly.

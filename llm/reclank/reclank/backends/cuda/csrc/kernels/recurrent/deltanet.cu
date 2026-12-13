@@ -1282,29 +1282,29 @@ static __device__ __forceinline__ float kqh_q6k_row1_i8_half(const uint8_t *w, c
     float s = 0.f;
     for (int b = sbk; b < cols / 256; b += 2) {
         const int base = b * 256 + 128 * n + 32 * u + 16 * hf;
-        const uint4 xl = *(const uint4 *)(xq + base);
-        const uint4 xh = *(const uint4 *)(xq + base + 64);
+        const uint4 xl = kq_ldca((const uint4 *)(xq + base));
+        const uint4 xh = kq_ldca((const uint4 *)(xq + base + 64));
         const uint32_t xlv[4] = {xl.x, xl.y, xl.z, xl.w};
         const uint32_t xhv[4] = {xh.x, xh.y, xh.z, xh.w};
-        const float sl = xs[base >> 5], sh = xs[(base >> 5) + 2];
+        const float sl = kq_ldca(xs + (base >> 5)), sh = kq_ldca(xs + (base >> 5) + 2);
 
         const uint8_t *ql = w + (size_t)b * 210;
         const uint16_t *pl = (const uint16_t *)(ql + 64 * n + 32 * u + 16 * hf);
         const uint16_t *ph = (const uint16_t *)(ql + 128 + 32 * n + 16 * hf);
         const int8_t *sc = (const int8_t *)(ql + 192);
-        const float d = kq_half(ql + 208);
+        const float d = __half2float(kq_ldca((const __half *)(ql + 208)));
         int dl = 0, dh = 0;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            uint32_t lq = (uint32_t)pl[2 * k] | ((uint32_t)pl[2 * k + 1] << 16);
-            uint32_t hq = (uint32_t)ph[2 * k] | ((uint32_t)ph[2 * k + 1] << 16);
+            uint32_t lq = (uint32_t)kq_ldca(pl + 2 * k) | ((uint32_t)kq_ldca(pl + 2 * k + 1) << 16);
+            uint32_t hq = (uint32_t)kq_ldca(ph + 2 * k) | ((uint32_t)kq_ldca(ph + 2 * k + 1) << 16);
             uint32_t cl = __vsub4((lq & 0x0f0f0f0fu) | (((hq >> sh_l) & 0x03030303u) << 4), 0x20202020u);
             uint32_t ch = __vsub4(((lq >> 4) & 0x0f0f0f0fu) | (((hq >> sh_h) & 0x03030303u) << 4), 0x20202020u);
             dl = rc_dp4a((int)cl, (int)xlv[k], dl);
             dh = rc_dp4a((int)ch, (int)xhv[k], dh);
         }
-        s = fmaf(d * (float)sc[sc_l] * sl, (float)dl,
-                 fmaf(d * (float)sc[sc_h] * sh, (float)dh, s));
+        s = fmaf(d * (float)kq_ldca(sc + sc_l) * sl, (float)dl,
+                 fmaf(d * (float)kq_ldca(sc + sc_h) * sh, (float)dh, s));
     }
     return kqh_hsum16(s);
 }
@@ -1322,17 +1322,17 @@ static __device__ __forceinline__ void kqh_q8r_row_i8_nt(const uint8_t *w, const
         sum[q] = 0.f;
     }
     for (int c = 16 * lane; c < cols; c += HALF ? 256 : 512) {
-        const uint4 qw = *(const uint4 *)(w + c);
-        const float dc = __half2float(ds[c >> 5]);
+        const uint4 qw = kq_ldcg((const uint4 *)(w + c));
+        const float dc = __half2float(kq_ldca(ds + (c >> 5)));
         #pragma unroll
         for (int q = 0; q < NT; ++q) {
             if (q < t) {
-                const uint4 xv = *(const uint4 *)(xq + (size_t)q * cols + c);
+                const uint4 xv = kq_ldca((const uint4 *)(xq + (size_t)q * cols + c));
                 int si = rc_dp4a((int)qw.x, (int)xv.x, 0);
                 si = rc_dp4a((int)qw.y, (int)xv.y, si);
                 si = rc_dp4a((int)qw.z, (int)xv.z, si);
                 si = rc_dp4a((int)qw.w, (int)xv.w, si);
-                sum[q] = fmaf((float)si, dc * xs[(size_t)q * np + (c >> 5)], sum[q]);
+                sum[q] = fmaf((float)si, dc * kq_ldca(xs + (size_t)q * np + (c >> 5)), sum[q]);
             }
         }
     }
@@ -1601,8 +1601,8 @@ __global__ void __launch_bounds__(KQH_CT_T) k_kqh_nvx_ct(const gp_rec *r, const 
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int kk = k0 + i;
-            const uint32_t cw = *(const uint32_t *)(blk + 32 * kk + 4 * r8);
-            const float4 xv = *(const float4 *)(x + 32 * b + 4 * kk);
+            const uint32_t cw = kq_ldcg((const uint32_t *)(blk + 32 * kk + 4 * r8));
+            const float4 xv = kq_ldx4((const float4 *)(x + 32 * b + 4 * kk));
             const float xs4[4] = {xv.x, xv.y, xv.z, xv.w};
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
@@ -1610,7 +1610,7 @@ __global__ void __launch_bounds__(KQH_CT_T) k_kqh_nvx_ct(const gp_rec *r, const 
             }
         }
         th[row][h] = __fadd_rn(__fadd_rn(a[0], a[1]), __fadd_rn(a[2], a[3]));
-        scb[row][h] = blk[256 + 16 * (h % 2) + row];
+        scb[row][h] = kq_ldcg(blk + 256 + 16 * (h % 2) + row);
     }
     __syncthreads();
     if (threadIdx.x < 16) {
@@ -1620,7 +1620,7 @@ __global__ void __launch_bounds__(KQH_CT_T) k_kqh_nvx_ct(const gp_rec *r, const 
         for (int h = 0; h < nh; ++h) {
             f = fmaf(th[row][h], kq_e4m3s(scb[row][h]), f);
         }
-        float g = *(const float *)wg;
+        float g = kq_ldcg((const float *)wg);
         if (dn) {
             float wq = rc_bf16r(__fmul_rn(DP(const float, 1)[j], g));
             DP(float, 9)[(size_t)j * hidden + 16 * grp + row] = rc_bf16r(__fmul_rn(rc_bf16r(__fmul_rn(f, 256.f)), wq));

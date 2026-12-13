@@ -47,6 +47,18 @@ static int i4_any_q4s(const gp_rec *r, int w0)
 
 static unsigned i4s_grid(int64_t rows);
 
+/* Pascal (no tensor cores): 2 rows per warp with pipelined int4_rows_p<false, 2, false> for step
+ * Q4_0 matrices of >= 512 rows (RECLANK_GPU_I4_R2=0 keeps 1 row/warp). */
+static int i4_r2_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECLANK_GPU_I4_R2");
+        on = v ? v[0] != '0' : !gg_caps.tc;
+    }
+    return on;
+}
+
 /* An int4 matrix of a step (operands x, w, out, rows, cols): staged (k_int4_linear_s; st from i4s_ok) or a
  * warp a row (k_int4_linear), in Q4S when q4s_is */
 static void i4_launch(const gp_rec *r, const gp_rec *dr, const int64_t *denv, const int64_t *henv, int xk, int wk,

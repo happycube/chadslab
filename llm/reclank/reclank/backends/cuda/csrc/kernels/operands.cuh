@@ -15,6 +15,45 @@ __device__ __forceinline__ float df(const gp_rec *r, const int64_t *e, int k)
 #define DP(T, k) ((T *)(intptr_t)di(r, e, (k)))
 #define DI(k) ((int)di(r, e, (k)))
 
+/* Explicit global cache hints on Pascal (sm_6x): pointers loaded via DP() are generic to nvcc so
+ * -Xptxas -dlcm=ca does not apply to them. Use __ldca for reused activations and __ldcg for streamed
+ * weights on Pascal; Volta+ keeps plain loads. */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+#define KQ_PASCAL_LD 1
+#else
+#define KQ_PASCAL_LD 0
+#endif
+template <typename T>
+__device__ __forceinline__ T kq_ldca(const T *p)
+{
+#if KQ_PASCAL_LD
+    return __ldca(p);
+#else
+    return *p;
+#endif
+}
+template <typename T>
+__device__ __forceinline__ T kq_ldcg(const T *p)
+{
+#if KQ_PASCAL_LD
+    return __ldcg(p);
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ float4 kq_ldx4(const float4 *p)
+{
+    return kq_ldca(p);
+}
+__device__ __forceinline__ uint4 kq_ldw16(const uint8_t *p)
+{
+    return kq_ldcg((const uint4 *)p);
+}
+__device__ __forceinline__ int kq_ldw1(const uint8_t *p)
+{
+    return kq_ldcg(p);
+}
+
 /* A GP_KQ_LINEAR record's x, w and out (operands 3, 4 and 9) for a kernel that takes them as pointers: when its
  * launch gives the record (rp; the pointer arguments null), the kernel reads them there, so a chain's body
  * (runtime/graphs.cu) runs it for every layer of its kind. */

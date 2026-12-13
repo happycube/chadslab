@@ -296,8 +296,8 @@ __global__ void k_embed_bf12_rows(const uint8_t *table, const int *tok, float *o
  * values of x loaded once for them, the loop of k_kq_linear_bf12_r; each row and token gets the same
  * operations in the same order for any nx (a verify group's rows have the bits of a step's). */
 template <int NT, int R>
-__global__ void __launch_bounds__(32 * KQ_RPB, 1) k_bf12_head(const uint8_t *w, const float *x, float *out,
-                                                             int rows, int cols, float cap, int nx)
+__global__ void __launch_bounds__(32 * KQ_RPB, BF12_R_MINB) k_bf12_head(const uint8_t *w, const float *x, float *out,
+                                                                        int rows, int cols, float cap, int nx)
 {
     PDL_START();
     int row0 = (blockIdx.x * KQ_RPB + threadIdx.x / 32) * R;
@@ -324,9 +324,9 @@ __global__ void __launch_bounds__(32 * KQ_RPB, 1) k_bf12_head(const uint8_t *w, 
         int E[R];
         #pragma unroll
         for (int q = 0; q < R; ++q) {
-            L[q] = *(const uint4 *)(wr[q] + c);
-            H[q] = *(const uint4 *)(wr[q] + cols + 16 * (c >> 5));
-            E[q] = wr[q][cols + cols / 2 + (c >> 5)];
+            L[q] = kq_ldw16(wr[q] + c);
+            H[q] = kq_ldw16(wr[q] + cols + 16 * (c >> 5));
+            E[q] = kq_ldw1(wr[q] + cols + cols / 2 + (c >> 5));
         }
         float wv[R][16];
         #pragma unroll
@@ -343,7 +343,7 @@ __global__ void __launch_bounds__(32 * KQ_RPB, 1) k_bf12_head(const uint8_t *w, 
         for (int j = 0; j < NT; ++j) {
             if (j < nx) {
                 const float4 *x4 = (const float4 *)(x + (size_t)j * cols + c);
-                float4 a[4] = {x4[0], x4[1], x4[2], x4[3]};
+                float4 a[4] = {kq_ldx4(x4), kq_ldx4(x4 + 1), kq_ldx4(x4 + 2), kq_ldx4(x4 + 3)};
                 #pragma unroll
                 for (int q = 0; q < R; ++q) {
                     float sv = sum[q][j];

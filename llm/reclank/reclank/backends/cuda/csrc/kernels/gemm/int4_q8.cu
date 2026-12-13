@@ -306,8 +306,8 @@ __global__ void k_mt_gemv_n(const float *x, const uint8_t *w, float *out, int ro
         #pragma unroll
         for (int j = 0; j < NT; ++j) {
             const float *xb = x + (size_t)j * cols + b * 32;
-            float4 xl = *(const float4 *)(xb + 4 * sub);
-            float4 xh = *(const float4 *)(xb + 16 + 4 * sub);
+            float4 xl = kq_ldx4((const float4 *)(xb + 4 * sub));
+            float4 xh = kq_ldx4((const float4 *)(xb + 16 + 4 * sub));
             #pragma unroll
             for (int i = 0; i < R; ++i) {
                 sum[i][j] += wl[i][0] * xl.x + wl[i][1] * xl.y + wl[i][2] * xl.z + wl[i][3] * xl.w
@@ -375,8 +375,8 @@ __global__ void k_mt_int4_rows(const float *x, const uint8_t *w, float *out, int
         #pragma unroll
         for (int j = 0; j < NT; ++j) {
             const float *xb = x + (size_t)j * cols + b * 32;
-            float4 xl = *(const float4 *)(xb + 4 * sub);
-            float4 xh = *(const float4 *)(xb + 16 + 4 * sub);
+            float4 xl = kq_ldx4((const float4 *)(xb + 4 * sub));
+            float4 xh = kq_ldx4((const float4 *)(xb + 16 + 4 * sub));
             #pragma unroll
             for (int i = 0; i < R; ++i) {
                 float acc = int4_part(q[i], xl, xh);

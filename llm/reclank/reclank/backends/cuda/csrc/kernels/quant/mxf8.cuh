@@ -30,7 +30,7 @@ __device__ __forceinline__ void mxf8_step(const uint32_t *q, const float *s, con
 #pragma unroll
     for (int jj = 0; jj < NT; ++jj) {
         if (NT == 1 || jj < tn) {
-            float4 xv = mxf8_bf16r4(*(const float4 *)(x + jj * xstride));
+            float4 xv = mxf8_bf16r4(kq_ldx4((const float4 *)(x + jj * xstride)));
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 float p = wv[r][0] * xv.x;
